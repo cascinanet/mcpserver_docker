@@ -61,6 +61,7 @@ Definiti in [app/mcp/catalog.py](app/mcp/catalog.py). Aggiungere un tipo = aggiu
 | `linkedin` | `python3 -m app.mcp_servers.linkedin_server` | `LINKEDIN_CLIENT_ID`, `LINKEDIN_CLIENT_SECRET`, `LINKEDIN_ORG_ID` + autorizzazione OAuth (vedi sotto) | pubblica/gestisce post sulla Pagina aziendale |
 | `meta` | `python3 -m app.mcp_servers.meta_server` | `META_APP_ID`, `META_APP_SECRET` + autorizzazione OAuth (vedi sotto) | pubblica/gestisce post su Pagine Facebook e account Instagram Business collegati |
 | `google_ads` | `python3 -m app.mcp_servers.google_ads_server` | `GOOGLE_ADS_CLIENT_ID`, `GOOGLE_ADS_CLIENT_SECRET`, `GOOGLE_ADS_CUSTOMER_ID` + autorizzazione OAuth (vedi sotto) | report e gestione campagne (pausa/attiva, budget) su un account Google Ads |
+| `bman` | `python3 -m app.mcp_servers.bman_server` | `BMAN_DOMINIO`, `BMAN_USERNAME`, `BMAN_PASSWORD`, `BMAN_CLIENT_ID`, `BMAN_CLIENT_SECRET` (nessun OAuth da browser) | sola lettura su articoli, giacenze, clienti, punti fedeltà e documenti di un negozio Bman |
 | `custom` | manuale | — | qualsiasi server MCP stdio |
 
 ### SQLite cifrato (SQLCipher)
@@ -386,6 +387,65 @@ Tool esposti: `elenco_campagne`, `report_performance`, `metti_in_pausa_campagna`
   (GAQL via `googleAds:search`, mutate via `campaigns:mutate`/`campaignBudgets:mutate`), da
   controllare al primo uso reale — in particolare i nomi dei campi nella risposta JSON REST
   (camelCase, es. `advertisingChannelType`).
+
+### Bman (articoli, clienti, documenti)
+
+Server MCP custom incluso nel repo ([app/mcp_servers/bman_server.py](app/mcp_servers/bman_server.py))
+sulle "API per gestionali esterni" di Bman (REST; la specifica OpenAPI è pubblicata dal negozio
+stesso in `https://{dominio}.bman.it/dev/swagger/external/swagger.json`, la guida in
+`https://{dominio}.bman.it/dev/docs`). **Sola lettura**: le operazioni di scrittura che l'API
+offre (creare ordini, preventivi e documenti, rettificare giacenze, modificare articoli e
+clienti, eliminare codici fornitore) non sono esposte di proposito, perché spostano dati
+gestionali reali; si aggiungono solo se servono, una alla volta.
+
+**Setup lato Bman**: da Bman, **Utilità → Impostazioni → Integrazione**, sezione **ApiREST**,
+crea un client: ottieni utente, password, **Client ID** e **Client Secret**. Il secret si vede
+**una sola volta**, alla creazione; se lo perdi, generane uno nuovo dalla stessa sezione.
+
+**Setup lato hub**: crea il server, tipo **Bman**, compila dominio del negozio (quello di
+`{dominio}.bman.it`, va bene anche l'indirizzo completo), utente, password, Client ID e Client
+Secret → Salva. **Non c'è nessun consenso OAuth da fare nel browser**: il server fa il login da
+sé. Un server vale per **un solo negozio** (il token emesso per un negozio risponde 403 su un
+altro): per un secondo negozio crea un secondo server.
+
+Tool esposti: `configurazione`, `cerca_articoli`, `disponibilita_articolo`, `cerca_clienti`,
+`cliente_per_partita_iva`, `fedelta_cliente`, `elenco_documenti`.
+
+- **Token e rate limit**: il login (`POST /oauth/api/auth/login`) dà un access token JWT di **30
+  minuti, senza refresh**, e l'API limita il login a **10 al minuto** per indirizzo. Il server
+  tiene il token in memoria e lo condivide fra i processi dello stesso server con un file in
+  `DATA_DIR/creds/<id>-bman.json` (chmod 600, senza password né secret: solo il token e una
+  impronta di negozio/utente/client che lo invalida se cambi configurazione), così il pool di
+  processi e i riavvii non rifanno il login ogni volta. Su un 401 rifà **un solo** login e
+  ritenta; se anche così fallisce, lo dice. Errori di login e delle API sono restituiti col
+  messaggio originale di Bman, con un suggerimento sul rimedio.
+- **Dominio validato**: finisce in un nome host (e lì vengono inviate le credenziali), quindi è
+  accettata solo un'etichetta DNS semplice; `https://cascinanet.bman.it/` viene ridotto a
+  `cascinanet`, valori come `evil.com/x` sono rifiutati.
+- **Dove sta il nome di un articolo**: Bman non ha un campo "nome" fisso. Compare nei *campi
+  opzionali* (le cui etichette sono configurate per negozio: `configurazione` tipo
+  `campi_opzionali`) e in `descrizioneHtml`. `cerca_articoli` restituisce un riassunto (prezzi
+  con e senza IVA, giacenza, disponibilità, categorie, tag, campi opzionali con la loro etichetta,
+  descrizione in testo semplice), non le centinaia di campi della risposta completa
+  (`completo: true` per averla). Le promozioni e i bundle attivi occupano sempre le prime righe di
+  ogni pagina.
+- **Convenzioni diverse fra le API**: la direzione dell'ordinamento è `0` crescente / `1`
+  decrescente in `getAnagrafiche` ma `1` crescente / `2` decrescente in `getDocumenti`: i tool
+  espongono solo `asc`/`desc` e fanno la conversione. `elenco_documenti` richiede sempre
+  `tipo_documento` (codice o nome), restituisce solo documenti terminati e al massimo 50 per pagina.
+- **Effetto collaterale di `elenco_documenti`**: per ogni documento restituito Bman avvia in
+  background la rigenerazione del PDF. Usa periodi e pagine contenuti invece di scorrere l'intero
+  archivio.
+- **Dati personali**: `cerca_clienti`, `cliente_per_partita_iva` e `fedelta_cliente` espongono
+  anagrafiche (nome, indirizzo, email, telefono, codice fiscale). `cerca_clienti` esige almeno un
+  criterio, perché senza filtri l'API restituirebbe l'intera anagrafica.
+- **Non ancora verificato dal vivo** (scritto sulla specifica OpenAPI e provato contro un Bman
+  simulato; da controllare al primo uso reale): il formato della risposta di
+  `config/nomecampoopzionale` (la specifica non lo descrive: si accettano le forme plausibili, e
+  se non si riconosce nulla i campi restano `opzionale1`…), l'operatore del filtro speciale `all`
+  di `cerca_articoli` (la specifica non lo indica: si usa `=`), i nomi esatti delle chiavi dei
+  filtri clienti (si assume che coincidano con i nomi dei campi della risposta) e la forma delle
+  risposte dei punti fedeltà.
 
 ## Struttura
 

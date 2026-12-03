@@ -137,6 +137,18 @@ SERVER_TYPES: list[ServerType] = [
              "singolo: non supporta un manager account (MCC) con più account.",
     ),
     ServerType(
+        key="bman",
+        label="Bman (gestionale: articoli, clienti, documenti)",
+        description="Consulta articoli, giacenze, clienti, punti fedeltà e documenti di un negozio Bman (sola lettura).",
+        command="python3",
+        args=["-m", "app.mcp_servers.bman_server", "--server-id", "<SERVER_ID>"],
+        credential_kind="none",
+        hint="Compila il dominio del negozio (quello di {dominio}.bman.it) e le credenziali ApiREST create in "
+             "Bman da Utilità → Impostazioni → Integrazione, sezione ApiREST: utente, password, Client ID e "
+             "Client Secret (il secret si vede una sola volta, alla creazione). Non serve nessuna "
+             "autorizzazione OAuth da browser: il server fa il login da solo. Sola lettura.",
+    ),
+    ServerType(
         key="custom",
         label="Personalizzato (comando manuale)",
         description="Definisci manualmente comando, argomenti ed env per un qualsiasi server MCP stdio.",
