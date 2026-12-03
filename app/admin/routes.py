@@ -135,6 +135,11 @@ async def save_server(
     google_ads_client_id: str = Form(""),
     google_ads_client_secret: str = Form(""),
     google_ads_customer_id: str = Form(""),
+    bman_dominio: str = Form(""),
+    bman_username: str = Form(""),
+    bman_password: str = Form(""),
+    bman_client_id: str = Form(""),
+    bman_client_secret: str = Form(""),
     user: str = Depends(require_login),
 ):
     server_id = id.strip()
@@ -194,6 +199,12 @@ async def save_server(
         # GOOGLE_ADS_DEVELOPER_TOKEN non ha un campo dedicato (facoltativo dal 9/2026, vedi
         # google_ads_server.py): chi lo vuole impostare lo scrive in "Env extra (JSON)", che
         # non va sovrascritto qui.
+    if server_type.key == "bman":
+        env_dict["BMAN_DOMINIO"] = bman_dominio.strip()
+        env_dict["BMAN_USERNAME"] = bman_username.strip()
+        env_dict["BMAN_PASSWORD"] = bman_password
+        env_dict["BMAN_CLIENT_ID"] = bman_client_id.strip()
+        env_dict["BMAN_CLIENT_SECRET"] = bman_client_secret.strip()
 
     store.upsert_server(build(env_dict, has_credentials))
     # Il processo "caldo" già in pool per questo server (se esiste) ha letto l'ambiente al suo

@@ -122,6 +122,40 @@
       </p>
     </div>
 
+    <!-- Sezione credenziali Bman: visibile solo per il tipo 'bman'. autocomplete disattivato perché il
+         browser potrebbe altrimenti riempire utente/password con quelli di login all'hub. -->
+    <div id="bman-creds-section" style="display:none;">
+      <label>Dominio del negozio (quello di <code>{dominio}.bman.it</code>)</label>
+      <input type="text" name="bman_dominio" autocomplete="off"
+             value="{{ server.env.get('BMAN_DOMINIO', '') if server else '' }}"
+             placeholder="es. cascinanet">
+
+      <label>Utente ApiREST</label>
+      <input type="text" name="bman_username" autocomplete="off"
+             value="{{ server.env.get('BMAN_USERNAME', '') if server else '' }}">
+
+      <label>Password</label>
+      <input type="password" name="bman_password" autocomplete="new-password"
+             value="{{ server.env.get('BMAN_PASSWORD', '') if server else '' }}">
+
+      <label>Client ID</label>
+      <input type="text" name="bman_client_id" autocomplete="off"
+             value="{{ server.env.get('BMAN_CLIENT_ID', '') if server else '' }}"
+             placeholder="es. erp_rossi">
+
+      <label>Client Secret</label>
+      <input type="password" name="bman_client_secret" autocomplete="new-password"
+             value="{{ server.env.get('BMAN_CLIENT_SECRET', '') if server else '' }}">
+      <p class="muted" style="margin:6px 0 0;">
+        Si creano in Bman da <strong>Utilità → Impostazioni → Integrazione</strong>, sezione
+        <strong>ApiREST</strong>. Il Client Secret si vede <strong>una sola volta</strong> alla
+        creazione: se lo perdi, generane uno nuovo dalla stessa sezione. Non serve nessuna
+        autorizzazione da browser: il server fa il login da solo e rinnova il token (30 minuti)
+        quando scade. Un server vale per un solo negozio: per un altro negozio creane un altro.
+        Il tipo è di <strong>sola lettura</strong>.
+      </p>
+    </div>
+
     <!-- Sezione tecnica: comando/argomenti/env. Per i tipi predefiniti è collassata. -->
     <details id="tech-section" {% if not server or server.type == 'custom' %}open{% endif %} style="margin-top:14px;">
       <summary class="muted" style="cursor:pointer;">Impostazioni tecniche (comando, argomenti, env)</summary>
@@ -296,6 +330,7 @@
   const linkedinSection = document.getElementById('linkedin-creds-section');
   const metaSection = document.getElementById('meta-creds-section');
   const googleAdsSection = document.getElementById('google-ads-creds-section');
+  const bmanSection = document.getElementById('bman-creds-section');
   const cmd = document.getElementById('command-input');
   const args = document.getElementById('args-input');
   const envInput = document.getElementById('env-input');
@@ -309,6 +344,7 @@
     linkedinSection.style.display = (t.key === 'linkedin') ? 'block' : 'none';
     metaSection.style.display = (t.key === 'meta') ? 'block' : 'none';
     googleAdsSection.style.display = (t.key === 'google_ads') ? 'block' : 'none';
+    bmanSection.style.display = (t.key === 'bman') ? 'block' : 'none';
     // Pre-compila comando/argomenti/env dal template solo quando si cambia tipo
     // (non in modifica al primo caricamento, per non sovrascrivere i valori salvati).
     if (prefillTech) {
