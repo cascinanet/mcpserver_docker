@@ -227,8 +227,10 @@ async def _api(method: str, path: str, *, body=None, params: dict | None = None)
             403: "token di un altro negozio, oppure API non disponibile per queste credenziali",
             404: "risorsa non trovata",
             429: "troppe richieste: riprova tra poco",
+            500: "errore interno di Bman: non è un problema dei parametri inviati e non si risolve riprovando; "
+                 "se si ripete sempre per lo stesso endpoint, segnalalo all'assistenza Bman",
         }.get(resp.status_code, "")
-        raise BmanError(f"Bman ha risposto {resp.status_code}: {_messaggio(resp) or 'nessun dettaglio'}"
+        raise BmanError(f"Bman ha risposto {resp.status_code}: {_messaggio(resp) or 'risposta senza messaggio'}"
                         + (f" — {hint}." if hint else "."))
     if not resp.content:
         return None
@@ -266,10 +268,40 @@ def _limite(valore, default: int = 20) -> int:
     return max(1, min(int(valore or default), _MAX_RISULTATI))
 
 
+# Bman restituisce alcuni testi (descrizioni, nomi di categoria, varianti) con le entità HTML
+# "rovinate": ogni '&' è diventata una 'x' ("xlt;p xgt;" = "<p>", "xamp;egrave;" = "&egrave;" = "è",
+# "xpara;" = "(" e "xparc;" = ")"). Verificato dal vivo sul negozio. Si ripristina solo se compare
+# uno di questi segni, così i testi normali non vengono toccati.
+_SEGNO_X_AL_POSTO_DI_E = re.compile(r"x(?:lt|gt|amp|quot|apos|para|parc|#\d+);")
+
+
+def _decodifica_testo(valore: str) -> str:
+    if not _SEGNO_X_AL_POSTO_DI_E.search(valore):
+        return valore
+    valore = valore.replace("xpara;", "(").replace("xparc;", ")")
+    valore = re.sub(r"x(?=(?:lt|gt|amp|quot|apos|#\d+);)", "&", valore)
+    for _ in range(3):  # "&amp;egrave;" richiede due passaggi
+        nuovo = html.unescape(valore)
+        if nuovo == valore:
+            break
+        valore = nuovo
+    return valore
+
+
+def _decodifica_ricorsiva(dati):
+    if isinstance(dati, str):
+        return _decodifica_testo(dati)
+    if isinstance(dati, list):
+        return [_decodifica_ricorsiva(v) for v in dati]
+    if isinstance(dati, dict):
+        return {k: _decodifica_ricorsiva(v) for k, v in dati.items()}
+    return dati
+
+
 def _testo_da_html(valore: str | None, massimo: int = 300) -> str | None:
     if not valore:
         return None
-    testo = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", valore))).strip()
+    testo = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", _decodifica_testo(valore)))).strip()
     return (testo[:massimo] + "…") if len(testo) > massimo else (testo or None)
 
 
@@ -308,7 +340,7 @@ async def _etichette() -> dict[int, str]:
     return _etichette_cache
 
 
-def _riassunto_articolo(a: dict, etichette: dict[int, str]) -> dict:
+def _riassunto_articolo(a: dict, etichette: dict[int, str], con_depositi: bool = True) -> dict:
     iva = a.get("iva") or 0
     przc = a.get("przc")
     campi = {}
@@ -327,9 +359,10 @@ def _riassunto_articolo(a: dict, etichette: dict[int, str]) -> dict:
         "prezzo_vendita_iva_esclusa": przc,
         "prezzo_vendita_iva_inclusa": round(przc * (1 + iva / 100), 2) if isinstance(przc, (int, float)) else None,
         "iva_percentuale": iva,
-        "giacenza": a.get("giacenza"),
-        "disponibilita": a.get("disponibilita"),
-        "in_arrivo": a.get("inArrivo"),
+        # Senza depositi l'API restituisce sempre 0: meglio nessun dato che un falso "esaurito".
+        "giacenza": a.get("giacenza") if con_depositi else None,
+        "disponibilita": a.get("disponibilita") if con_depositi else None,
+        "in_arrivo": a.get("inArrivo") if con_depositi else None,
         "unita_di_misura": a.get("unitaDiMisura"),
         "categorie": [a[f"categoria{i}str"] for i in range(1, 11) if a.get(f"categoria{i}str")],
         "tag": a.get("tags") or [],
@@ -437,9 +470,23 @@ async def _configurazione(args: dict) -> dict:
             if valore is None and tipo != "numerazioni":
                 raise ValueError(f"Per '{tipo}' serve 'id_ragione_sociale' (vedi tipo='ragioni_sociali').")
             params[chiave_api] = valore
+        elif nome == "id_padre":
+            # La radice dell'albero è -1 (verificato dal vivo): con 0 o senza il parametro non
+            # si ottiene nulla di utile, quindi i due casi vengono ricondotti alla radice.
+            params["idPadre"] = -1 if not valore else valore
         else:
             params[_CONFIG_PARAM_API[nome]] = valore
-    return {"tipo": tipo, "dati": await _api("GET", path, params=params)}
+    return {"tipo": tipo, "dati": _decodifica_ricorsiva(await _api("GET", path, params=params))}
+
+
+def _depositi_predefiniti() -> list[int]:
+    """Depositi da usare per giacenza e disponibilità quando la chiamata non li indica: env facoltativa
+    BMAN_DEPOSITI ('1,2'). L'elenco dei depositi non è ricavabile dall'API (config/depositi dà errore 500)."""
+    out = []
+    for parte in os.environ.get("BMAN_DEPOSITI", "").replace(";", ",").split(","):
+        if parte.strip().isdigit():
+            out.append(int(parte.strip()))
+    return out
 
 
 async def _cerca_articoli(args: dict) -> dict:
@@ -469,24 +516,30 @@ async def _cerca_articoli(args: dict) -> dict:
     if args.get("ordina_per"):
         body["ordinamentoCampo"] = args["ordina_per"]
         body["ordinamentoDirezione"] = 0 if (args.get("direzione") or "desc").lower() == "asc" else 1
-    if args.get("id_depositi"):
-        body["listaDepositi"] = [int(i) for i in args["id_depositi"]]
+    depositi = [int(i) for i in args["id_depositi"]] if args.get("id_depositi") else _depositi_predefiniti()
+    if depositi:
+        body["listaDepositi"] = depositi
 
     articoli = await _api("POST", "/anag/getAnagrafiche", body=body) or []
     if args.get("completo"):
         elenco = articoli
     else:
         etichette = await _etichette()
-        elenco = [_riassunto_articolo(a, etichette) for a in articoli]
+        elenco = [_riassunto_articolo(a, etichette, con_depositi=bool(depositi)) for a in articoli]
+    avviso = None if depositi else (
+        "Giacenza e disponibilità NON sono state calcolate: senza 'id_depositi' l'API Bman le restituisce "
+        "sempre a 0 (e nel riassunto sono null). Riprova indicando gli ID dei depositi, oppure usa "
+        "'disponibilita_articolo'.")
     return {
         "articoli": elenco,
         "pagina": pagina,
         "per_pagina": per_pagina,
         "restituiti": len(elenco),
         "possibili_altre_pagine": len(articoli) >= per_pagina,
+        "depositi_usati": depositi or None,
+        "avviso": avviso,
         "nota": "Le promozioni e i bundle attivi occupano sempre le prime righe di ogni pagina, "
-                "prima degli articoli normali. Giacenza e disponibilità sono sui depositi indicati "
-                "in 'id_depositi' (tutti, se omesso).",
+                "prima degli articoli normali. Giacenza e disponibilità sono sui soli depositi indicati.",
     }
 
 
@@ -505,23 +558,25 @@ async def _disponibilita_articolo(args: dict) -> dict:
             "nota": "Giacenza reale meno la quantità impegnata, più l'eventuale merce in arrivo."}
 
 
-_CLIENTE_FILTRI = (("ragione_sociale", "ragioneSociale"), ("nome", "nome"), ("cognome", "cognome"),
-                   ("email", "email1"), ("comune", "comune"), ("provincia", "provincia"))
-
-
 async def _cerca_clienti(args: dict) -> dict:
-    filtri = [_filtro(chiave, "LIKE", _like(args[nome])) for nome, chiave in _CLIENTE_FILTRI if args.get(nome)]
-    if args.get("partita_iva"):
-        filtri.append(_filtro("partitaiva", "=", args["partita_iva"].strip()))
-    if args.get("codice_fiscale"):
-        filtri.append(_filtro("codicefiscale", "=", args["codice_fiscale"].strip().upper()))
+    # L'API accetta solo chiavi di filtro in una lista bianca, con maiuscole/minuscole esatte, e non
+    # la documenta. Verificata dal vivo: 'RagioneSociale' (con 'ragioneSociale', 'nome', 'email1',
+    # 'partitaiva', ... risponde 400 "filtro non valido"). Per la partita IVA c'è un endpoint dedicato.
+    filtri = []
+    if args.get("ragione_sociale"):
+        filtri.append(_filtro("RagioneSociale", "LIKE", _like(args["ragione_sociale"])))
     filtri += _filtri_extra(args.get("filtri"))
     if not filtri:
         # Senza filtri l'API restituirebbe l'intera anagrafica clienti.
-        raise ValueError("Indica almeno un criterio di ricerca (ragione_sociale, nome, cognome, email, "
-                         "partita_iva, codice_fiscale, comune, provincia o 'filtri').")
+        raise ValueError("Indica 'ragione_sociale' (o 'filtri'). Per cercare per partita IVA usa 'cliente_per_partita_iva'.")
     limite = _limite(args.get("limite"))
-    clienti = await _api("POST", "/clienti/filters", body=filtri) or []
+    try:
+        clienti = await _api("POST", "/clienti/filters", body=filtri) or []
+    except BmanError as exc:
+        if "filtro" in str(exc).lower():
+            raise BmanError(f"{exc} Le chiavi di filtro dei clienti sono limitate e rispettano maiuscole e minuscole: "
+                            "l'unica verificata è 'RagioneSociale'. Per la partita IVA usa 'cliente_per_partita_iva'.") from exc
+        raise
     return {
         "clienti": [_riassunto_cliente(c) for c in clienti[:limite]],
         "totale_trovati": len(clienti),
@@ -601,7 +656,7 @@ TOOLS = [
             "required": ["tipo"],
             "properties": {
                 "tipo": {"type": "string", "enum": list(_CONFIG), "description": "Quale elenco leggere."},
-                "id_padre": {"type": "integer", "description": "Solo per 'categorie': ID della categoria padre (0 = radice)."},
+                "id_padre": {"type": "integer", "description": "Solo per 'categorie': ID della categoria padre (omesso = categorie di primo livello)."},
                 "indice_campo": {"type": "integer", "description": "Solo per 'campi_opzionali': numero del campo (1-25), 0 per tutti."},
                 "id_ragione_sociale": {"type": "integer", "description": "Per 'conti_correnti' e 'modalita_pagamento' (obbligatorio) e 'numerazioni' (facoltativo)."},
                 "id_gruppo": {"type": "integer", "description": "Solo per 'varianti': ID del gruppo."},
@@ -625,7 +680,7 @@ TOOLS = [
                 "filtri": {"type": "array", "description": "Filtri avanzati, chiave/operatore/valore, nei campi ammessi dall'API (es. przc, tipoArt, bmanShop).",
                            "items": {"type": "object", "required": ["chiave", "operatore", "valore"],
                                      "properties": {"chiave": {"type": "string"}, "operatore": {"type": "string"}, "valore": {"type": "string"}}}},
-                "id_depositi": {"type": "array", "items": {"type": "integer"}, "description": "ID dei depositi su cui calcolare giacenza e disponibilità (vedi configurazione 'depositi')."},
+                "id_depositi": {"type": "array", "items": {"type": "integer"}, "description": "ID dei depositi su cui calcolare giacenza e disponibilità. SENZA, giacenza e disponibilità non vengono calcolate (l'API darebbe sempre 0). Se non li conosci, chiedili all'utente: l'elenco depositi di Bman al momento dà errore 500."},
                 "ordina_per": {"type": "string", "description": "Campo per ordinare, tra quelli filtrabili (es. codice, przc, ID). Default: ID decrescente."},
                 "direzione": {"type": "string", "enum": ["asc", "desc"], "description": "Direzione dell'ordinamento (default desc)."},
                 "pagina": _PAGINA,
@@ -653,19 +708,14 @@ TOOLS = [
     ),
     types.Tool(
         name="cerca_clienti",
-        description="Cerca clienti non cancellati in Bman. Serve almeno un criterio; i criteri si combinano in AND.",
+        description="Cerca clienti non cancellati in Bman per ragione sociale (contiene) o con filtri avanzati. "
+                    "Per la partita IVA usa 'cliente_per_partita_iva'. I criteri si combinano in AND.",
         inputSchema={
             "type": "object",
             "properties": {
-                "ragione_sociale": {"type": "string", "description": "Contiene."},
-                "nome": {"type": "string", "description": "Contiene."},
-                "cognome": {"type": "string", "description": "Contiene."},
-                "email": {"type": "string", "description": "Contiene (email principale)."},
-                "partita_iva": {"type": "string", "description": "Uguale."},
-                "codice_fiscale": {"type": "string", "description": "Uguale."},
-                "comune": {"type": "string", "description": "Contiene."},
-                "provincia": {"type": "string", "description": "Contiene."},
-                "filtri": {"type": "array", "description": "Filtri avanzati chiave/operatore/valore sui campi del cliente.",
+                "ragione_sociale": {"type": "string", "description": "Contiene. Chiave API 'RagioneSociale'."},
+                "filtri": {"type": "array", "description": "Filtri avanzati chiave/operatore/valore. Le chiavi sono limitate dall'API e "
+                                                           "sensibili alle maiuscole (verificata: RagioneSociale); una chiave non ammessa dà errore 400.",
                            "items": {"type": "object", "required": ["chiave", "operatore", "valore"],
                                      "properties": {"chiave": {"type": "string"}, "operatore": {"type": "string"}, "valore": {"type": "string"}}}},
                 "limite": {"type": "integer", "description": "Numero massimo di clienti restituiti (default 20, max 100)."},
