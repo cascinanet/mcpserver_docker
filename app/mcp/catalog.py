@@ -139,14 +139,14 @@ SERVER_TYPES: list[ServerType] = [
     ServerType(
         key="bman",
         label="Bman (gestionale: articoli, clienti, documenti)",
-        description="Consulta articoli, giacenze, clienti, punti fedeltà e documenti di un negozio Bman (sola lettura).",
+        description="Consulta e gestisce articoli, giacenze, clienti, ordini e documenti di un negozio Bman (anche in scrittura).",
         command="python3",
         args=["-m", "app.mcp_servers.bman_server", "--server-id", "<SERVER_ID>"],
         credential_kind="none",
         hint="Compila il dominio del negozio (quello di {dominio}.bman.it) e le credenziali ApiREST create in "
              "Bman da Utilità → Impostazioni → Integrazione, sezione ApiREST: utente, password, Client ID e "
              "Client Secret (il secret si vede una sola volta, alla creazione). Non serve nessuna "
-             "autorizzazione OAuth da browser: il server fa il login da solo. Sola lettura.",
+             "autorizzazione OAuth da browser: il server fa il login da solo. Le scritture modificano dati reali: per disattivarle aggiungi in Env extra {\"BMAN_SOLA_LETTURA\": \"true\"}; per la giacenza predefinita su certi depositi {\"BMAN_DEPOSITI\": \"1,2\"}.",
     ),
     ServerType(
         key="custom",
