@@ -1,10 +1,10 @@
 """Server MCP per Bman (gestionale): articoli, giacenze, clienti, punti fedeltà e documenti.
 
-Solo lettura. Usa le "API per gestionali esterni" di Bman (REST, specifica OpenAPI in
-https://{dominio}.bman.it/dev/swagger/external/swagger.json). Le operazioni di scrittura
-(creare ordini o documenti, rettificare giacenze, modificare articoli e clienti) non sono
-esposte di proposito: spostano dati gestionali reali e vanno aggiunte solo se servono, una
-alla volta.
+Lettura e scrittura. Usa le "API per gestionali esterni" di Bman (REST, specifica OpenAPI in
+https://{dominio}.bman.it/dev/swagger/external/swagger.json). Le scritture (clienti, articoli,
+giacenze, ordini, preventivi, documenti, codici fornitore) modificano dati gestionali reali e non
+hanno un "annulla": ogni strumento ha l'opzione 'simula', controlla i campi prima dell'invio e non
+ripete mai l'invio dopo un errore di rete; BMAN_SOLA_LETTURA=true le disattiva.
 
 Autenticazione: non c'è un consenso OAuth da fare nel browser. Il server fa il login da sé
 (POST {base}/oauth/api/auth/login con username, password, clientId e clientSecret, creati da
@@ -20,6 +20,9 @@ Configurazione (env):
     BMAN_PASSWORD        obbligatoria
     BMAN_CLIENT_ID       obbligatoria
     BMAN_CLIENT_SECRET   obbligatoria (si vede una sola volta, alla creazione del client)
+    BMAN_DEPOSITI        facoltativa: ID dei depositi ("1,2") per giacenza e disponibilità quando la
+                         chiamata non li indica (senza depositi l'API darebbe sempre 0)
+    BMAN_SOLA_LETTURA    facoltativa: "true" nasconde e rifiuta tutti gli strumenti di scrittura
     DATA_DIR             ereditata dall'hub, usata per il file con il token
 Argomenti:
     --server-id <id>     ID del server nell'hub, per il nome del file con il token
@@ -39,6 +42,7 @@ import logging
 import os
 import re
 import time
+from datetime import datetime
 from pathlib import Path
 
 import httpx
@@ -46,6 +50,8 @@ import httpx
 import mcp.types as types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
+
+from app.mcp_servers import bman_campi as campi
 
 logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s bman-mcp: %(message)s")
 logger = logging.getLogger("bman-mcp")
@@ -81,6 +87,10 @@ class ConfigError(Exception):
 
 class BmanError(Exception):
     """Errore restituito da Bman, con il messaggio originale e un suggerimento sul rimedio."""
+
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
 
 
 # --- configurazione e token -------------------------------------------------------------
@@ -208,15 +218,18 @@ def _messaggio(resp: httpx.Response) -> str:
     return str(data)[:300]
 
 
-async def _api(method: str, path: str, *, body=None, params: dict | None = None):
+async def _api(method: str, path: str, *, body=None, params: dict | None = None, form: dict | None = None):
+    """'form' = invio multipart/form-data con quei campi di testo (usato solo da PUT /clienti/{id}, la
+    cui specifica lo dichiara così); altrimenti il corpo è JSON."""
     cfg = _settings()
     url = f"{_base(cfg['BMAN_DOMINIO'])}/dev{path}"
     params = {k: v for k, v in (params or {}).items() if v is not None}
     token = await _get_token(cfg)
     for tentativo in (1, 2):
         async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-            resp = await client.request(method, url, json=body, params=params or None,
-                                        headers={"Authorization": f"Bearer {token}"})
+            extra = {"files": {k: (None, v) for k, v in form.items()}} if form is not None else {"json": body}
+            resp = await client.request(method, url, params=params or None,
+                                        headers={"Authorization": f"Bearer {token}"}, **extra)
         if resp.status_code == 401 and tentativo == 1:
             token = await _get_token(cfg, rifiutato=token)  # scaduto o revocato: un solo nuovo login
             continue
@@ -227,9 +240,11 @@ async def _api(method: str, path: str, *, body=None, params: dict | None = None)
             403: "token di un altro negozio, oppure API non disponibile per queste credenziali",
             404: "risorsa non trovata",
             429: "troppe richieste: riprova tra poco",
+            500: "errore interno di Bman: non è un problema dei parametri inviati e non si risolve riprovando; "
+                 "se si ripete sempre per lo stesso endpoint, segnalalo all'assistenza Bman",
         }.get(resp.status_code, "")
-        raise BmanError(f"Bman ha risposto {resp.status_code}: {_messaggio(resp) or 'nessun dettaglio'}"
-                        + (f" — {hint}." if hint else "."))
+        raise BmanError(f"Bman ha risposto {resp.status_code}: {_messaggio(resp) or 'risposta senza messaggio'}"
+                        + (f" — {hint}." if hint else "."), status=resp.status_code)
     if not resp.content:
         return None
     try:
@@ -266,10 +281,40 @@ def _limite(valore, default: int = 20) -> int:
     return max(1, min(int(valore or default), _MAX_RISULTATI))
 
 
+# Bman restituisce alcuni testi (descrizioni, nomi di categoria, varianti) con le entità HTML
+# "rovinate": ogni '&' è diventata una 'x' ("xlt;p xgt;" = "<p>", "xamp;egrave;" = "&egrave;" = "è",
+# "xpara;" = "(" e "xparc;" = ")"). Verificato dal vivo sul negozio. Si ripristina solo se compare
+# uno di questi segni, così i testi normali non vengono toccati.
+_SEGNO_X_AL_POSTO_DI_E = re.compile(r"x(?:lt|gt|amp|quot|apos|para|parc|#\d+);")
+
+
+def _decodifica_testo(valore: str) -> str:
+    if not _SEGNO_X_AL_POSTO_DI_E.search(valore):
+        return valore
+    valore = valore.replace("xpara;", "(").replace("xparc;", ")")
+    valore = re.sub(r"x(?=(?:lt|gt|amp|quot|apos|#\d+);)", "&", valore)
+    for _ in range(3):  # "&amp;egrave;" richiede due passaggi
+        nuovo = html.unescape(valore)
+        if nuovo == valore:
+            break
+        valore = nuovo
+    return valore
+
+
+def _decodifica_ricorsiva(dati):
+    if isinstance(dati, str):
+        return _decodifica_testo(dati)
+    if isinstance(dati, list):
+        return [_decodifica_ricorsiva(v) for v in dati]
+    if isinstance(dati, dict):
+        return {k: _decodifica_ricorsiva(v) for k, v in dati.items()}
+    return dati
+
+
 def _testo_da_html(valore: str | None, massimo: int = 300) -> str | None:
     if not valore:
         return None
-    testo = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", valore))).strip()
+    testo = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", _decodifica_testo(valore)))).strip()
     return (testo[:massimo] + "…") if len(testo) > massimo else (testo or None)
 
 
@@ -308,7 +353,7 @@ async def _etichette() -> dict[int, str]:
     return _etichette_cache
 
 
-def _riassunto_articolo(a: dict, etichette: dict[int, str]) -> dict:
+def _riassunto_articolo(a: dict, etichette: dict[int, str], con_depositi: bool = True) -> dict:
     iva = a.get("iva") or 0
     przc = a.get("przc")
     campi = {}
@@ -327,9 +372,10 @@ def _riassunto_articolo(a: dict, etichette: dict[int, str]) -> dict:
         "prezzo_vendita_iva_esclusa": przc,
         "prezzo_vendita_iva_inclusa": round(przc * (1 + iva / 100), 2) if isinstance(przc, (int, float)) else None,
         "iva_percentuale": iva,
-        "giacenza": a.get("giacenza"),
-        "disponibilita": a.get("disponibilita"),
-        "in_arrivo": a.get("inArrivo"),
+        # Senza depositi l'API restituisce sempre 0: meglio nessun dato che un falso "esaurito".
+        "giacenza": a.get("giacenza") if con_depositi else None,
+        "disponibilita": a.get("disponibilita") if con_depositi else None,
+        "in_arrivo": a.get("inArrivo") if con_depositi else None,
         "unita_di_misura": a.get("unitaDiMisura"),
         "categorie": [a[f"categoria{i}str"] for i in range(1, 11) if a.get(f"categoria{i}str")],
         "tag": a.get("tags") or [],
@@ -437,9 +483,23 @@ async def _configurazione(args: dict) -> dict:
             if valore is None and tipo != "numerazioni":
                 raise ValueError(f"Per '{tipo}' serve 'id_ragione_sociale' (vedi tipo='ragioni_sociali').")
             params[chiave_api] = valore
+        elif nome == "id_padre":
+            # La radice dell'albero è -1 (verificato dal vivo): con 0 o senza il parametro non
+            # si ottiene nulla di utile, quindi i due casi vengono ricondotti alla radice.
+            params["idPadre"] = -1 if not valore else valore
         else:
             params[_CONFIG_PARAM_API[nome]] = valore
-    return {"tipo": tipo, "dati": await _api("GET", path, params=params)}
+    return {"tipo": tipo, "dati": _decodifica_ricorsiva(await _api("GET", path, params=params))}
+
+
+def _depositi_predefiniti() -> list[int]:
+    """Depositi da usare per giacenza e disponibilità quando la chiamata non li indica: env facoltativa
+    BMAN_DEPOSITI ('1,2'). L'elenco dei depositi non è ricavabile dall'API (config/depositi dà errore 500)."""
+    out = []
+    for parte in os.environ.get("BMAN_DEPOSITI", "").replace(";", ",").split(","):
+        if parte.strip().isdigit():
+            out.append(int(parte.strip()))
+    return out
 
 
 async def _cerca_articoli(args: dict) -> dict:
@@ -469,24 +529,30 @@ async def _cerca_articoli(args: dict) -> dict:
     if args.get("ordina_per"):
         body["ordinamentoCampo"] = args["ordina_per"]
         body["ordinamentoDirezione"] = 0 if (args.get("direzione") or "desc").lower() == "asc" else 1
-    if args.get("id_depositi"):
-        body["listaDepositi"] = [int(i) for i in args["id_depositi"]]
+    depositi = [int(i) for i in args["id_depositi"]] if args.get("id_depositi") else _depositi_predefiniti()
+    if depositi:
+        body["listaDepositi"] = depositi
 
     articoli = await _api("POST", "/anag/getAnagrafiche", body=body) or []
     if args.get("completo"):
         elenco = articoli
     else:
         etichette = await _etichette()
-        elenco = [_riassunto_articolo(a, etichette) for a in articoli]
+        elenco = [_riassunto_articolo(a, etichette, con_depositi=bool(depositi)) for a in articoli]
+    avviso = None if depositi else (
+        "Giacenza e disponibilità NON sono state calcolate: senza 'id_depositi' l'API Bman le restituisce "
+        "sempre a 0 (e nel riassunto sono null). Riprova indicando gli ID dei depositi, oppure usa "
+        "'disponibilita_articolo'.")
     return {
         "articoli": elenco,
         "pagina": pagina,
         "per_pagina": per_pagina,
         "restituiti": len(elenco),
         "possibili_altre_pagine": len(articoli) >= per_pagina,
+        "depositi_usati": depositi or None,
+        "avviso": avviso,
         "nota": "Le promozioni e i bundle attivi occupano sempre le prime righe di ogni pagina, "
-                "prima degli articoli normali. Giacenza e disponibilità sono sui depositi indicati "
-                "in 'id_depositi' (tutti, se omesso).",
+                "prima degli articoli normali. Giacenza e disponibilità sono sui soli depositi indicati.",
     }
 
 
@@ -505,23 +571,25 @@ async def _disponibilita_articolo(args: dict) -> dict:
             "nota": "Giacenza reale meno la quantità impegnata, più l'eventuale merce in arrivo."}
 
 
-_CLIENTE_FILTRI = (("ragione_sociale", "ragioneSociale"), ("nome", "nome"), ("cognome", "cognome"),
-                   ("email", "email1"), ("comune", "comune"), ("provincia", "provincia"))
-
-
 async def _cerca_clienti(args: dict) -> dict:
-    filtri = [_filtro(chiave, "LIKE", _like(args[nome])) for nome, chiave in _CLIENTE_FILTRI if args.get(nome)]
-    if args.get("partita_iva"):
-        filtri.append(_filtro("partitaiva", "=", args["partita_iva"].strip()))
-    if args.get("codice_fiscale"):
-        filtri.append(_filtro("codicefiscale", "=", args["codice_fiscale"].strip().upper()))
+    # L'API accetta solo chiavi di filtro in una lista bianca, con maiuscole/minuscole esatte, e non
+    # la documenta. Verificata dal vivo: 'RagioneSociale' (con 'ragioneSociale', 'nome', 'email1',
+    # 'partitaiva', ... risponde 400 "filtro non valido"). Per la partita IVA c'è un endpoint dedicato.
+    filtri = []
+    if args.get("ragione_sociale"):
+        filtri.append(_filtro("RagioneSociale", "LIKE", _like(args["ragione_sociale"])))
     filtri += _filtri_extra(args.get("filtri"))
     if not filtri:
         # Senza filtri l'API restituirebbe l'intera anagrafica clienti.
-        raise ValueError("Indica almeno un criterio di ricerca (ragione_sociale, nome, cognome, email, "
-                         "partita_iva, codice_fiscale, comune, provincia o 'filtri').")
+        raise ValueError("Indica 'ragione_sociale' (o 'filtri'). Per cercare per partita IVA usa 'cliente_per_partita_iva'.")
     limite = _limite(args.get("limite"))
-    clienti = await _api("POST", "/clienti/filters", body=filtri) or []
+    try:
+        clienti = await _api("POST", "/clienti/filters", body=filtri) or []
+    except BmanError as exc:
+        if "filtro" in str(exc).lower():
+            raise BmanError(f"{exc} Le chiavi di filtro dei clienti sono limitate e rispettano maiuscole e minuscole: "
+                            "l'unica verificata è 'RagioneSociale'. Per la partita IVA usa 'cliente_per_partita_iva'.") from exc
+        raise
     return {
         "clienti": [_riassunto_cliente(c) for c in clienti[:limite]],
         "totale_trovati": len(clienti),
@@ -588,7 +656,325 @@ async def _elenco_documenti(args: dict) -> dict:
     }
 
 
+# --- scritture --------------------------------------------------------------------------
+#
+# Ogni operazione modifica dati gestionali REALI e non c'è un "annulla" via API. Per questo:
+#  - le chiavi si controllano prima dell'invio (Bman ignora in silenzio quelle che non conosce);
+#  - 'simula' = true mostra cosa verrebbe inviato senza inviare nulla;
+#  - nessun tentativo automatico dopo un errore di rete: se non si sa se la richiesta è arrivata,
+#    si dice chiaramente che l'esito è incerto (un secondo invio potrebbe duplicare un documento);
+#  - BMAN_SOLA_LETTURA=true (env) disattiva tutte le scritture senza toccare il codice.
+
+def _sola_lettura() -> bool:
+    return os.environ.get("BMAN_SOLA_LETTURA", "").strip().lower() in ("1", "true", "si", "sì", "yes")
+
+
+def _normalizza(dati, schema, percorso: str = "dati"):
+    """Controlla le chiavi di 'dati' sullo schema e le riporta alla grafia esatta dell'API
+    (che non distingue maiuscole e minuscole, ma così il messaggio d'errore e la simulazione
+    mostrano i nomi veri). Chiavi sconosciute -> errore con l'elenco di quelle ammesse."""
+    if schema == "mappa":
+        if not isinstance(dati, dict):
+            raise ValueError(f"'{percorso}' deve essere un oggetto chiave -> valore.")
+        return dati
+    if isinstance(schema, campi.Lista):
+        if not isinstance(dati, list) or not all(isinstance(x, dict) for x in dati):
+            raise ValueError(f"'{percorso}' deve essere una lista di oggetti.")
+        return [_normalizza(x, schema.elemento, f"{percorso}[{i}]") for i, x in enumerate(dati)]
+    if schema is None:
+        return dati
+    if not isinstance(dati, dict):
+        raise ValueError(f"'{percorso}' deve essere un oggetto.")
+    canoniche = {k.lower(): k for k in schema}
+    out = {}
+    for chiave, valore in dati.items():
+        canonica = canoniche.get(str(chiave).lower())
+        if canonica is None:
+            vicine = [k for k in schema if str(chiave).lower()[:4] and str(chiave).lower()[:4] in k.lower()][:8]
+            raise ValueError(
+                f"Campo sconosciuto in '{percorso}': '{chiave}'. Bman ignorerebbe in silenzio un campo che non conosce, "
+                + (f"quindi l'operazione non verrebbe eseguita come previsto. Forse intendevi: {', '.join(vicine)}. " if vicine else "")
+                + f"Campi ammessi: {', '.join(schema)}.")
+        if valore is None:
+            continue  # null = "non indicato"; per Bman equivale a non inviare il campo
+        out[canonica] = _normalizza(valore, schema[canonica], f"{percorso}.{canonica}")
+    return out
+
+
+def _numero(valore, nome: str, *, minimo: float | None = None, strettamente_positivo: bool = False) -> float:
+    if isinstance(valore, bool) or not isinstance(valore, (int, float)):
+        raise ValueError(f"'{nome}' deve essere un numero.")
+    if strettamente_positivo and valore <= 0:
+        raise ValueError(f"'{nome}' deve essere maggiore di zero.")
+    if minimo is not None and valore < minimo:
+        raise ValueError(f"'{nome}' non può essere minore di {minimo:g}.")
+    return valore
+
+
+def _intero(valore, nome: str) -> int:
+    if isinstance(valore, bool) or not isinstance(valore, (int, float, str)) or not str(valore).lstrip("-").isdigit():
+        raise ValueError(f"'{nome}' deve essere un numero intero.")
+    return int(valore)
+
+
+def _data_ora(valore, nome: str) -> None:
+    try:
+        datetime.fromisoformat(str(valore).replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError(f"'{nome}' deve essere una data in formato ISO, es. 2026-12-31 o 2026-12-31T10:30:00.") from None
+
+
+def _richiedi(dati: dict, *chiavi: str) -> None:
+    mancanti = [k for k in chiavi if dati.get(k) in (None, "")]
+    if mancanti:
+        raise ValueError(f"Mancano campi obbligatori in 'dati': {', '.join(mancanti)}.")
+
+
+def _righe_valide(righe, nome: str, *, chiave_qt: str = "qt", descrizione_obbligatoria: bool = False) -> None:
+    if not righe:
+        raise ValueError(f"'{nome}' deve contenere almeno una riga.")
+    for i, r in enumerate(righe):
+        _numero(r.get(chiave_qt), f"{nome}[{i}].{chiave_qt}", strettamente_positivo=True)
+        if not (r.get("codice") or r.get("idAnagrafica")):
+            raise ValueError(f"'{nome}[{i}]': indica 'codice' oppure 'idAnagrafica'.")
+        if descrizione_obbligatoria and not r.get("descrizione"):
+            raise ValueError(f"'{nome}[{i}].descrizione' è obbligatoria.")
+
+
+async def _esegui(args: dict, metodo: str, path: str, corpo, *, riepilogo):
+    """Invia (o, con 'simula', mostra soltanto) la richiesta di scrittura."""
+    if args.get("simula"):
+        return {"simulazione": True, "inviato": False, "richiesta": f"{metodo} {path}", "corpo": corpo,
+                "nota": "Nessuna modifica fatta in Bman. Richiama lo strumento senza 'simula' per eseguire davvero."}
+    risposta = await _api(metodo, path, body=corpo)
+    return {"eseguito": True, **riepilogo(risposta)}
+
+
+def _dati(args: dict, schema, *, nome: str = "dati") -> dict:
+    grezzo = args.get(nome)
+    if not isinstance(grezzo, dict) or not grezzo:
+        raise ValueError(f"Serve '{nome}': un oggetto con i campi da scrivere (nomi dei campi dell'API Bman).")
+    return _normalizza(grezzo, schema, nome)
+
+
+async def _rettifica_giacenza(args: dict) -> dict:
+    if args.get("id_articolo") is None or args.get("id_deposito") is None:
+        raise ValueError("Servono 'id_articolo' e 'id_deposito'.")
+    corpo = {"idAnagrafica": _intero(args["id_articolo"], "id_articolo"),
+             "idDeposito": _intero(args["id_deposito"], "id_deposito")}
+    modalita = [n for n in ("nuova_qt", "seriali_da_aggiungere", "seriali_da_rimuovere") if args.get(n) not in (None, [], "")]
+    if not modalita:
+        raise ValueError("Indica 'nuova_qt' (articoli normali o con varianti) oppure i seriali da aggiungere/rimuovere.")
+    if "nuova_qt" in modalita and len(modalita) > 1:
+        raise ValueError("'nuova_qt' non si combina con i seriali: sono articoli di tipo diverso.")
+    if "nuova_qt" in modalita:
+        corpo["nuovaQt"] = _numero(args["nuova_qt"], "nuova_qt", minimo=0)
+    for src, dst in (("seriali_da_aggiungere", "serialiDaAggiungere"), ("seriali_da_rimuovere", "serialiDaRimuovere")):
+        if args.get(src):
+            if not isinstance(args[src], list) or not all(isinstance(x, str) and x.strip() for x in args[src]):
+                raise ValueError(f"'{src}' deve essere una lista di numeri di serie (testo).")
+            corpo[dst] = [x.strip() for x in args[src]]
+    if args.get("id_variante"):
+        corpo["idAnagraficaVariante"] = _intero(args["id_variante"], "id_variante")
+    elif args.get("valori_varianti"):
+        corpo["valoriVarianti"] = _normalizza(args["valori_varianti"], campi.Lista({"variante": None, "varianteValore": None}), "valori_varianti")
+
+    def riepilogo(r):
+        righe = (r or {}).get("righe") or []
+        return {"righe_modificate": [{"id_riga_giacenza": x.get("idArticolo"), "seriale": x.get("seriale"),
+                                      "qt_prima": x.get("vecchiaQt"), "qt_dopo": x.get("nuovaQt")} for x in righe]}
+    return await _esegui(args, "POST", "/anag/rettificaGiacenza", corpo, riepilogo=riepilogo)
+
+
+async def _crea_cliente(args: dict) -> dict:
+    _rifiuta_campi_di_sistema(args)
+    dati = _dati(args, campi.CLIENTE)
+    if not any(dati.get(k) for k in ("ragioneSociale", "nome", "cognome")):
+        raise ValueError("Per creare un cliente indica almeno 'ragioneSociale' oppure 'nome'/'cognome'.")
+    return await _esegui(args, "POST", "/clienti", dati, riepilogo=lambda r: {"cliente": _riassunto_cliente(r or {})})
+
+
+def _rifiuta_campi_di_sistema(args: dict) -> None:
+    grezzo = args.get("dati")
+    if isinstance(grezzo, dict):
+        vietati = [k for k in grezzo if str(k).lower() in campi.CLIENTE_SOLO_SISTEMA]
+        if vietati:
+            raise ValueError(f"I campi {', '.join(vietati)} li gestisce Bman e non si modificano con le API "
+                             "(per l'ID del cliente usa 'id_cliente').")
+
+
+async def _aggiorna_cliente(args: dict) -> dict:
+    if args.get("id_cliente") is None:
+        raise ValueError("Serve 'id_cliente' (vedi cerca_clienti).")
+    id_cliente = _intero(args["id_cliente"], "id_cliente")
+    _rifiuta_campi_di_sistema(args)
+    dati = _dati(args, campi.CLIENTE)
+    if not dati:
+        raise ValueError("Indica almeno un campo da modificare in 'dati'.")
+    # Aggiornamento parziale: solo i campi indicati e non nulli sovrascrivono quelli esistenti.
+    # La specifica dichiara il corpo come multipart/form-data con un campo 'cliente', ma il testo
+    # parla di "JSON inviato": si prova il JSON e, solo se Bman risponde 415 (formato non
+    # supportato, quindi nulla è stato elaborato), si ripete come multipart.
+    path = f"/clienti/{id_cliente}"
+    if args.get("simula"):
+        return await _esegui(args, "PUT", path, dati, riepilogo=lambda r: {})
+    try:
+        risposta = await _api("PUT", path, body=dati)
+    except BmanError as exc:
+        if exc.status != 415:
+            raise
+        risposta = await _api("PUT", path, form={"cliente": json.dumps(dati, ensure_ascii=False)})
+    return {"eseguito": True, "cliente": _riassunto_cliente(risposta or {})}
+
+
+async def _crea_articolo(args: dict) -> dict:
+    dati = _dati(args, campi.ARTICOLO_CREA)
+    _richiedi(dati, "codice")
+    if "tipoArt" not in dati:
+        raise ValueError("Indica 'tipoArt': 0 normale, 1 seriale, 5 con varianti, 10 servizio, 11 contratto.")
+    if _intero(dati["tipoArt"], "tipoArt") not in (0, 1, 5, 10, 11):
+        raise ValueError("'tipoArt' non supportato in creazione: ammessi 0 normale, 1 seriale, 5 con varianti, 10 servizio, 11 contratto.")
+    if not (dati.get("idDeposito") or dati.get("deposito")):
+        raise ValueError("Indica 'idDeposito' (o 'deposito' per nome): serve per la giacenza iniziale.")
+    for nome in ("prza", "przb", "przc", "qt"):
+        if nome in dati:
+            _numero(dati[nome], nome, minimo=0)
+    return await _esegui(args, "POST", "/anag/insertAnagrafica", dati, riepilogo=lambda r: {"id_articolo": r})
+
+
+async def _aggiorna_articolo(args: dict) -> dict:
+    if args.get("id_articolo") is None:
+        raise ValueError("Serve 'id_articolo' (vedi cerca_articoli).")
+    dati = _dati(args, campi.ARTICOLO_AGGIORNA)
+    dati.pop("idAnagrafica", None)
+    if not dati:
+        raise ValueError("Indica almeno un campo da modificare in 'dati'.")
+    corpo = {"idAnagrafica": _intero(args["id_articolo"], "id_articolo"), **dati}
+    for nome in ("prza", "przb", "przc"):
+        if nome in corpo:
+            _numero(corpo[nome], nome, minimo=0)
+    r = await _esegui(args, "POST", "/anag/updateAnagrafica", corpo, riepilogo=lambda r: {"id_articolo": r})
+    if r.get("eseguito"):
+        r["attenzione"] = ("Le liste (codici aggiuntivi, foto, tag, prezzi e provvigioni per listino) sostituiscono per intero "
+                           "quelle presenti. Giacenze: usa 'rettifica_giacenza', non si modificano da qui.")
+    return r
+
+
+async def _codice_fornitore(args: dict) -> dict:
+    azione = (args.get("azione") or "").strip().lower()
+    if azione not in ("salva", "elimina"):
+        raise ValueError("'azione' deve essere 'salva' o 'elimina'.")
+    if args.get("id_articolo") is None or args.get("id_fornitore") is None:
+        raise ValueError("Servono 'id_articolo' e 'id_fornitore'.")
+    corpo = {"idAnagrafica": _intero(args["id_articolo"], "id_articolo"), "idFornitore": _intero(args["id_fornitore"], "id_fornitore")}
+    if azione == "salva":
+        if not args.get("codice_fornitore"):
+            raise ValueError("Per salvare serve 'codice_fornitore'.")
+        corpo["codiceFornitore"] = str(args["codice_fornitore"]).strip()
+        corpo["qtConfezione"] = _numero(args.get("qt_confezione", 1), "qt_confezione", strettamente_positivo=True)
+        corpo["prezzoAcquistoFornitore"] = _numero(args.get("prezzo_acquisto", 0), "prezzo_acquisto", minimo=0)
+        path = "/anag/insertUpdateFornitore"
+    else:
+        if args.get("codice_fornitore"):
+            corpo["codiceFornitore"] = str(args["codice_fornitore"]).strip()
+        path = "/anag/deleteFornitore"
+    avviso = None if corpo.get("codiceFornitore") or azione == "salva" else \
+        "Senza 'codice_fornitore' vengono eliminati TUTTI i codici di questo articolo per questo fornitore."
+    r = await _esegui(args, "POST", path, corpo, riepilogo=lambda r: {"azione": azione, "esito": r})
+    if avviso:
+        r["avviso"] = avviso
+    return r
+
+
+def _controlla_carrello(dati: dict, preventivo: bool) -> None:
+    _richiedi(dati, "riferimento", "idGruppoOrdine", "comprezzi")
+    if _intero(dati["comprezzi"], "comprezzi") not in (1, 2):
+        raise ValueError("'comprezzi' deve essere 1 (prezzi ivati) o 2 (prezzi netti).")
+    if not (dati.get("cliID") or dati.get("cliCodFiscale") or dati.get("cliPIva") or dati.get("cliEmail")):
+        raise ValueError("Indica il cliente: 'cliID' (consigliato) oppure codice fiscale, partita IVA o email; "
+                         "se non esiste, Bman lo crea con i dati 'cli...' indicati.")
+    _righe_valide(dati.get("oggetti"), "oggetti", descrizione_obbligatoria=True)
+    prezzo = "prezzoIvato" if dati["comprezzi"] == 1 else "prezzoNetto"
+    for i, r in enumerate(dati["oggetti"]):
+        if r.get(prezzo) is not None:
+            _numero(r[prezzo], f"oggetti[{i}].{prezzo}", minimo=0)
+    for nome in ("dataOrdine", "dataScadenzaPreventivo"):
+        if dati.get(nome):
+            _data_ora(dati[nome], nome)
+    if preventivo and not dati.get("dataScadenzaPreventivo"):
+        raise ValueError("Per un preventivo serve 'dataScadenzaPreventivo'.")
+
+
+async def _crea_ordine(args: dict) -> dict:
+    tipo = (args.get("tipo") or "ordine").strip().lower()
+    if tipo not in ("ordine", "preventivo"):
+        raise ValueError("'tipo' deve essere 'ordine' o 'preventivo'.")
+    dati = _dati(args, campi.ORDINE)
+    _controlla_carrello(dati, preventivo=tipo == "preventivo")
+    # Per Bman l'invio dell'email al cliente è attivo di default: qui è spento, salvo richiesta esplicita.
+    dati.setdefault("inviaMailOrdine", False)
+    path = "/documents/createorder" if tipo == "ordine" else "/documents/createquotation"
+    return await _esegui(args, "POST", path, dati, riepilogo=lambda r: {"tipo": tipo, "id_documento": (r or {}).get("idOrdine"),
+        "nota": "Bman ha avviato in automatico le notifiche webhook e la generazione del PDF."
+                + (" L'email al cliente è stata inviata." if dati.get("inviaMailOrdine") else " Email al cliente non inviata.")})
+
+
+async def _crea_documento(args: dict) -> dict:
+    dati = _dati(args, campi.DOCUMENTO)
+    _richiedi(dati, "tipoDocumento", "idUtente", "idDeposito", "idRagione", "comePrezzi")
+    _intero(dati["tipoDocumento"], "tipoDocumento")
+    if _intero(dati["comePrezzi"], "comePrezzi") not in (1, 2):
+        raise ValueError("'comePrezzi' deve essere 1 (prezzi ivati) o 2 (prezzi netti).")
+    if not dati.get("righe"):
+        raise ValueError("'righe' deve contenere almeno una riga.")
+    for i, r in enumerate(dati["righe"]):
+        _numero(r.get("qt"), f"righe[{i}].qt", strettamente_positivo=True)
+        if r.get("codice") == "INTERNAL_CODE":
+            if not r.get("descrizione") or r.get("prezzo") is None or not r.get("idIva"):
+                raise ValueError(f"'righe[{i}]': una voce libera (INTERNAL_CODE) richiede descrizione, prezzo e idIva.")
+        elif not (r.get("codice") or r.get("idAnagrafica")):
+            raise ValueError(f"'righe[{i}]': indica 'codice' oppure 'idAnagrafica'.")
+        if r.get("prezzo") is not None:
+            _numero(r["prezzo"], f"righe[{i}].prezzo", minimo=0)
+    return await _esegui(args, "POST", "/documents/createdocument", dati,
+                         riepilogo=lambda r: {"id_documento": (r or {}).get("idDocumento")})
+
+
+async def _crea_ordine_fornitore(args: dict) -> dict:
+    dati = _dati(args, campi.ORDINE_FORNITORE)
+    _richiedi(dati, "idGruppoOrdine")
+    if not (dati.get("idFornitore") or dati.get("fornitore")):
+        raise ValueError("Indica il fornitore: 'idFornitore' (consigliato) oppure i dati in 'fornitore' (se non esiste, Bman lo crea).")
+    _righe_valide(dati.get("righe"), "righe")
+    for i, r in enumerate(dati["righe"]):
+        if r.get("prezzoAcquisto") is not None:
+            _numero(r["prezzoAcquisto"], f"righe[{i}].prezzoAcquisto", minimo=0)
+    if dati.get("dataOrdine"):
+        _data_ora(dati["dataOrdine"], "dataOrdine")
+    return await _esegui(args, "POST", "/documents/createsupplierorder", dati, riepilogo=lambda r: {
+        "id_ordine": (r or {}).get("idOrdine"), "id_fornitore": (r or {}).get("idFornitore"),
+        "nota": "L'ordine è numerato e inviato; a Bman non risulta nessuna email al fornitore né il PDF."})
+
+
+async def _crea_ordine_tra_depositi(args: dict) -> dict:
+    dati = _dati(args, campi.ORDINE_TRA_DEPOSITI)
+    _richiedi(dati, "idGruppoMittente", "idGruppoDestinatario")
+    if not dati.get("idRighe") or not isinstance(dati["idRighe"], list):
+        raise ValueError("'idRighe' deve essere la lista degli ID delle righe d'ordine da copiare.")
+    quantita = dati.get("righeQuantita")
+    if not isinstance(quantita, dict) or {str(k) for k in quantita} != {str(i) for i in dati["idRighe"]}:
+        raise ValueError("'righeQuantita' deve avere una quantità per ciascuna riga di 'idRighe' (chiave = ID riga).")
+    for k, v in quantita.items():
+        _numero(v, f"righeQuantita[{k}]", strettamente_positivo=True)
+    return await _esegui(args, "POST", "/documents/createorderdeposito", dati,
+                         riepilogo=lambda r: {"id_ordine": (r or {}).get("idOrdine")})
+
+
 _PAGINA = {"type": "integer", "description": "Numero della pagina, da 1 (default 1)."}
+
+_AVVISO = ("ATTENZIONE: scrive dati REALI nel gestionale e non si può annullare via API. Chiedi conferma "
+           "all'utente prima di eseguire; con simula=true mostra cosa verrebbe inviato senza modificare nulla.")
+_SIMULA = {"type": "boolean", "description": "true = controlla e mostra la richiesta senza inviarla a Bman (nessuna modifica)."}
 
 TOOLS = [
     types.Tool(
@@ -601,7 +987,7 @@ TOOLS = [
             "required": ["tipo"],
             "properties": {
                 "tipo": {"type": "string", "enum": list(_CONFIG), "description": "Quale elenco leggere."},
-                "id_padre": {"type": "integer", "description": "Solo per 'categorie': ID della categoria padre (0 = radice)."},
+                "id_padre": {"type": "integer", "description": "Solo per 'categorie': ID della categoria padre (omesso = categorie di primo livello)."},
                 "indice_campo": {"type": "integer", "description": "Solo per 'campi_opzionali': numero del campo (1-25), 0 per tutti."},
                 "id_ragione_sociale": {"type": "integer", "description": "Per 'conti_correnti' e 'modalita_pagamento' (obbligatorio) e 'numerazioni' (facoltativo)."},
                 "id_gruppo": {"type": "integer", "description": "Solo per 'varianti': ID del gruppo."},
@@ -625,7 +1011,7 @@ TOOLS = [
                 "filtri": {"type": "array", "description": "Filtri avanzati, chiave/operatore/valore, nei campi ammessi dall'API (es. przc, tipoArt, bmanShop).",
                            "items": {"type": "object", "required": ["chiave", "operatore", "valore"],
                                      "properties": {"chiave": {"type": "string"}, "operatore": {"type": "string"}, "valore": {"type": "string"}}}},
-                "id_depositi": {"type": "array", "items": {"type": "integer"}, "description": "ID dei depositi su cui calcolare giacenza e disponibilità (vedi configurazione 'depositi')."},
+                "id_depositi": {"type": "array", "items": {"type": "integer"}, "description": "ID dei depositi su cui calcolare giacenza e disponibilità. SENZA, giacenza e disponibilità non vengono calcolate (l'API darebbe sempre 0). Se non li conosci, chiedili all'utente: l'elenco depositi di Bman al momento dà errore 500."},
                 "ordina_per": {"type": "string", "description": "Campo per ordinare, tra quelli filtrabili (es. codice, przc, ID). Default: ID decrescente."},
                 "direzione": {"type": "string", "enum": ["asc", "desc"], "description": "Direzione dell'ordinamento (default desc)."},
                 "pagina": _PAGINA,
@@ -653,19 +1039,14 @@ TOOLS = [
     ),
     types.Tool(
         name="cerca_clienti",
-        description="Cerca clienti non cancellati in Bman. Serve almeno un criterio; i criteri si combinano in AND.",
+        description="Cerca clienti non cancellati in Bman per ragione sociale (contiene) o con filtri avanzati. "
+                    "Per la partita IVA usa 'cliente_per_partita_iva'. I criteri si combinano in AND.",
         inputSchema={
             "type": "object",
             "properties": {
-                "ragione_sociale": {"type": "string", "description": "Contiene."},
-                "nome": {"type": "string", "description": "Contiene."},
-                "cognome": {"type": "string", "description": "Contiene."},
-                "email": {"type": "string", "description": "Contiene (email principale)."},
-                "partita_iva": {"type": "string", "description": "Uguale."},
-                "codice_fiscale": {"type": "string", "description": "Uguale."},
-                "comune": {"type": "string", "description": "Contiene."},
-                "provincia": {"type": "string", "description": "Contiene."},
-                "filtri": {"type": "array", "description": "Filtri avanzati chiave/operatore/valore sui campi del cliente.",
+                "ragione_sociale": {"type": "string", "description": "Contiene. Chiave API 'RagioneSociale'."},
+                "filtri": {"type": "array", "description": "Filtri avanzati chiave/operatore/valore. Le chiavi sono limitate dall'API e "
+                                                           "sensibili alle maiuscole (verificata: RagioneSociale); una chiave non ammessa dà errore 400.",
                            "items": {"type": "object", "required": ["chiave", "operatore", "valore"],
                                      "properties": {"chiave": {"type": "string"}, "operatore": {"type": "string"}, "valore": {"type": "string"}}}},
                 "limite": {"type": "integer", "description": "Numero massimo di clienti restituiti (default 20, max 100)."},
@@ -713,6 +1094,121 @@ TOOLS = [
             },
         },
     ),
+
+    types.Tool(
+        name="rettifica_giacenza",
+        description="Corregge la giacenza REALE di un articolo su un deposito, portandola al valore indicato (non è una differenza) "
+                    "e registrando il movimento di magazzino. Per gli articoli seriali si aggiungono o tolgono seriali specifici. "
+                    "Una chiamata corregge una sola riga: per gli articoli con varianti indica la combinazione. " + _AVVISO,
+        inputSchema={
+            "type": "object",
+            "required": ["id_articolo", "id_deposito"],
+            "properties": {
+                "id_articolo": {"type": "integer", "description": "ID dell'articolo."},
+                "id_deposito": {"type": "integer", "description": "ID del deposito."},
+                "nuova_qt": {"type": "number", "description": "Nuova giacenza reale ASSOLUTA (articoli normali e con varianti), >= 0."},
+                "id_variante": {"type": "integer", "description": "Solo articoli con varianti: ID della combinazione (ha la precedenza su valori_varianti)."},
+                "valori_varianti": {"type": "array", "description": "Solo articoli con varianti: la combinazione per nome.",
+                                    "items": {"type": "object", "properties": {"variante": {"type": "string", "description": "es. Colore"}, "varianteValore": {"type": "string", "description": "es. Rosso"}}}},
+                "seriali_da_aggiungere": {"type": "array", "items": {"type": "string"}, "description": "Solo articoli seriali: numeri di serie da aggiungere (quantità 1)."},
+                "seriali_da_rimuovere": {"type": "array", "items": {"type": "string"}, "description": "Solo articoli seriali: numeri di serie da rimuovere (un seriale inesistente dà errore)."},
+                "simula": _SIMULA,
+            },
+        },
+    ),
+    types.Tool(
+        name="crea_cliente",
+        description="Crea un cliente (o contatto) in Bman. 'dati' usa i nomi dei campi dell'API: tipoCli (0 privato, 1 azienda), "
+                    "ragioneSociale, nome, cognome, indirizzo, civico, cap, comune, provincia (sigla), nazione, telefono1, cellulare, email1, pec, "
+                    "codicefiscale, partitaiva, codiceFattElettronica, note, tipo (0 cliente, 1 fornitore, 2 generico, 3 lead)... "
+                    "Prima controlla con cliente_per_partita_iva che non esista già. " + _AVVISO,
+        inputSchema={"type": "object", "required": ["dati"], "properties": {
+            "dati": {"type": "object", "description": "Campi del cliente, con i nomi dell'API Bman (un nome sbagliato dà errore)."},
+            "simula": _SIMULA}},
+    ),
+    types.Tool(
+        name="aggiorna_cliente",
+        description="Modifica un cliente esistente: solo i campi indicati in 'dati' (non nulli) sovrascrivono quelli attuali, gli altri restano. "
+                    "Stessi nomi di campo di crea_cliente. Punti fedeltà e dati di sistema non si modificano. " + _AVVISO,
+        inputSchema={"type": "object", "required": ["id_cliente", "dati"], "properties": {
+            "id_cliente": {"type": "integer", "description": "ID del cliente (vedi cerca_clienti)."},
+            "dati": {"type": "object", "description": "Solo i campi da cambiare, con i nomi dell'API Bman."},
+            "simula": _SIMULA}},
+    ),
+    types.Tool(
+        name="crea_articolo",
+        description="Crea un articolo (normale, seriale, con varianti, servizio, contratto) con prezzi, categorie, codici e giacenza iniziale. "
+                    "'dati' usa i nomi dei campi dell'API: codice, tipoArt (0 normale, 1 seriale, 5 con varianti, 10 servizio, 11 contratto), "
+                    "idDeposito (obbligatorio, per la giacenza iniziale), qt, prza (acquisto), przc (vendita IVA esclusa), iva (codice aliquota "
+                    "come nel negozio, es. IVA22), strCategoria1..10 (per nome, create se mancano), opzionale1..25, descrizioneHtml, unitaDiMisura, "
+                    "tags, arrFoto (solo https), codiciAggiuntivi, prezziPerListino, varianti, seriali, bmanShop, ecommerce... " + _AVVISO,
+        inputSchema={"type": "object", "required": ["dati"], "properties": {
+            "dati": {"type": "object", "description": "Campi dell'articolo, con i nomi dell'API Bman (un nome sbagliato dà errore)."},
+            "simula": _SIMULA}},
+    ),
+    types.Tool(
+        name="aggiorna_articolo",
+        description="Modifica un articolo esistente. Stessi campi di crea_articolo (più idAttributo, idIva, idCategoriaSconto, ...). "
+                    "Attenzione: le liste (codiciAggiuntivi, arrFoto, tags, prezziPerListino, provvigioniPerListino) SOSTITUISCONO per intero quelle "
+                    "attuali: per aggiungere un tag, rimanda anche quelli esistenti. La giacenza non si cambia da qui (usa rettifica_giacenza). " + _AVVISO,
+        inputSchema={"type": "object", "required": ["id_articolo", "dati"], "properties": {
+            "id_articolo": {"type": "integer", "description": "ID dell'articolo (vedi cerca_articoli)."},
+            "dati": {"type": "object", "description": "Solo i campi da cambiare, con i nomi dell'API Bman."},
+            "simula": _SIMULA}},
+    ),
+    types.Tool(
+        name="codice_fornitore",
+        description="Salva (crea o aggiorna) o elimina il codice con cui un fornitore fornisce un articolo, con quantità per confezione e prezzo di acquisto. "
+                    "Eliminando senza 'codice_fornitore' si cancellano TUTTI i codici di quella coppia articolo/fornitore. " + _AVVISO,
+        inputSchema={"type": "object", "required": ["azione", "id_articolo", "id_fornitore"], "properties": {
+            "azione": {"type": "string", "enum": ["salva", "elimina"]},
+            "id_articolo": {"type": "integer"}, "id_fornitore": {"type": "integer", "description": "ID del fornitore (contatto)."},
+            "codice_fornitore": {"type": "string", "description": "Codice presso il fornitore (obbligatorio per 'salva')."},
+            "qt_confezione": {"type": "number", "description": "Quantità per confezione (default 1)."},
+            "prezzo_acquisto": {"type": "number", "description": "Prezzo di acquisto presso il fornitore (default 0)."},
+            "simula": _SIMULA}},
+    ),
+    types.Tool(
+        name="crea_ordine",
+        description="Crea un ordine cliente (o un preventivo, con tipo='preventivo') completo: intestazione, righe, spedizione e pagamento; impegna "
+                    "le quantità a magazzino e avvia webhook e PDF. L'email al cliente NON viene inviata, salvo 'inviaMailOrdine': true. "
+                    "'dati': riferimento*, idGruppoOrdine* (deposito che riceve), comprezzi* (1 prezzi ivati, 2 netti), cliID (o cliCodFiscale/cliPIva/cliEmail "
+                    "e dati cli...: il cliente viene creato se manca), oggetti* (righe: codice o idAnagrafica, descrizione*, qt, prezzoIvato/prezzoNetto, iva), "
+                    "idModalitaPagamento, statoPagamento (1 non pagato, 2 pagato), spedizione... (spedizioneIDSede, spedizioneNome...), note, noteInterne, "
+                    "dataScadenzaPreventivo (obbligatoria per i preventivi), nonImpegnareArticoli. " + _AVVISO,
+        inputSchema={"type": "object", "required": ["dati"], "properties": {
+            "tipo": {"type": "string", "enum": ["ordine", "preventivo"], "description": "Default ordine."},
+            "dati": {"type": "object", "description": "Il carrello, con i nomi dei campi dell'API Bman."},
+            "simula": _SIMULA}},
+    ),
+    types.Tool(
+        name="crea_documento",
+        description="Crea un documento contabile o di magazzino (scontrino, fattura, DDT, nota di credito, carico, reso...: non ordini né preventivi, per quelli usa crea_ordine). "
+                    "'dati': tipoDocumento* (vedi elenco_documenti per i codici), idUtente*, idDeposito*, idRagione*, idDestinatario (cliente o fornitore; obbligatorio "
+                    "tranne scontrino, vendita non contabilizzata e carico), comePrezzi* (1 ivati, 2 netti), idNumerazione, fattElettr, righe* (codice o idAnagrafica, qt > 0, "
+                    "prezzo, scontoPerc, idIva; voce libera = codice INTERNAL_CODE con descrizione, prezzo e idIva). Gli ID si trovano con 'configurazione'. " + _AVVISO,
+        inputSchema={"type": "object", "required": ["dati"], "properties": {
+            "dati": {"type": "object", "description": "Il documento, con i nomi dei campi dell'API Bman."},
+            "simula": _SIMULA}},
+    ),
+    types.Tool(
+        name="crea_ordine_fornitore",
+        description="Crea un ordine a fornitore (viene numerato e portato allo stato inviato; nessuna email al fornitore). "
+                    "'dati': idGruppoOrdine* (deposito che ordina e riceve), idFornitore (o i dati in 'fornitore': viene cercato per CF, P.IVA o email, "
+                    "creato se manca), righe* (idAnagrafica o codice, qt, prezzoAcquisto facoltativo, scontoPerc), riferimento, dataOrdine, note, noteInterne. " + _AVVISO,
+        inputSchema={"type": "object", "required": ["dati"], "properties": {
+            "dati": {"type": "object", "description": "L'ordine, con i nomi dei campi dell'API Bman."},
+            "simula": _SIMULA}},
+    ),
+    types.Tool(
+        name="crea_ordine_tra_depositi",
+        description="Crea un ordine di trasferimento tra depositi copiando righe d'ordine esistenti con le quantità indicate. "
+                    "'dati': idGruppoMittente*, idGruppoDestinatario*, idRighe* (ID delle righe d'ordine da copiare), righeQuantita* "
+                    "(oggetto ID riga -> quantità esatta, una per ogni riga), idUtente. " + _AVVISO,
+        inputSchema={"type": "object", "required": ["dati"], "properties": {
+            "dati": {"type": "object", "description": "L'ordine, con i nomi dei campi dell'API Bman."},
+            "simula": _SIMULA}},
+    ),
 ]
 
 _DISPATCH = {
@@ -723,7 +1219,21 @@ _DISPATCH = {
     "cliente_per_partita_iva": _cliente_per_partita_iva,
     "fedelta_cliente": _fedelta_cliente,
     "elenco_documenti": _elenco_documenti,
+    "rettifica_giacenza": _rettifica_giacenza,
+    "crea_cliente": _crea_cliente,
+    "aggiorna_cliente": _aggiorna_cliente,
+    "crea_articolo": _crea_articolo,
+    "aggiorna_articolo": _aggiorna_articolo,
+    "codice_fornitore": _codice_fornitore,
+    "crea_ordine": _crea_ordine,
+    "crea_documento": _crea_documento,
+    "crea_ordine_fornitore": _crea_ordine_fornitore,
+    "crea_ordine_tra_depositi": _crea_ordine_tra_depositi,
 }
+
+SCRITTURE = frozenset({"rettifica_giacenza", "crea_cliente", "aggiorna_cliente", "crea_articolo", "aggiorna_articolo",
+                       "codice_fornitore", "crea_ordine", "crea_documento", "crea_ordine_fornitore",
+                       "crea_ordine_tra_depositi"})
 
 
 def _sanitize(message: str) -> str:
@@ -740,6 +1250,8 @@ app = Server("bman")
 
 @app.list_tools()
 async def list_tools() -> list[types.Tool]:
+    if _sola_lettura():
+        return [t for t in TOOLS if t.name not in SCRITTURE]
     return TOOLS
 
 
@@ -748,6 +1260,9 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
     handler = _DISPATCH.get(name)
     if handler is None:
         return [types.TextContent(type="text", text=f"Tool sconosciuto: {name}")]
+    if name in SCRITTURE and _sola_lettura():
+        return [types.TextContent(type="text", text="Le scritture su Bman sono disattivate (BMAN_SOLA_LETTURA è attiva "
+                                                   "nelle variabili d'ambiente del server).")]
     try:
         result = await handler(arguments or {})
         return [types.TextContent(type="text", text=json.dumps(result, ensure_ascii=False, default=str))]
@@ -756,6 +1271,11 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
     except httpx.RequestError as exc:
         safe = _sanitize(str(exc))
         logger.warning("Tool '%s': Bman irraggiungibile: %s", name, safe)
+        if name in SCRITTURE and not (arguments or {}).get("simula") and not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+            # La richiesta può essere arrivata: rifare l'invio potrebbe duplicare un documento o un movimento.
+            return [types.TextContent(type="text", text=f"ESITO INCERTO: la connessione con Bman è caduta ({safe}) dopo l'invio, "
+                                                       "quindi l'operazione potrebbe essere stata eseguita. NON riprovare subito: "
+                                                       "verifica prima in Bman (con gli strumenti di lettura) se i dati sono stati scritti.")]
         return [types.TextContent(type="text", text=f"Impossibile raggiungere Bman: {safe}")]
     except Exception as exc:  # noqa: BLE001
         safe = _sanitize(str(exc))
@@ -770,7 +1290,7 @@ async def _run() -> None:
 
 def main() -> None:
     global SERVER_ID
-    parser = argparse.ArgumentParser(description="Server MCP Bman (gestionale, sola lettura)")
+    parser = argparse.ArgumentParser(description="Server MCP Bman (gestionale)")
     parser.add_argument("--server-id", default="bman", help="ID del server nell'hub (per il file con il token)")
     SERVER_ID = parser.parse_args().server_id
     asyncio.run(_run())

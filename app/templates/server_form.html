@@ -152,7 +152,8 @@
         creazione: se lo perdi, generane uno nuovo dalla stessa sezione. Non serve nessuna
         autorizzazione da browser: il server fa il login da solo e rinnova il token (30 minuti)
         quando scade. Un server vale per un solo negozio: per un altro negozio creane un altro.
-        Il tipo è di <strong>sola lettura</strong>.
+        Il tipo può anche <strong>scrivere</strong> in Bman (ordini, articoli, clienti, giacenze): per disattivare le
+        scritture aggiungi <code>BMAN_SOLA_LETTURA</code> = <code>true</code> in Env extra.
       </p>
     </div>
 

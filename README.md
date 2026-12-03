@@ -61,7 +61,7 @@ Definiti in [app/mcp/catalog.py](app/mcp/catalog.py). Aggiungere un tipo = aggiu
 | `linkedin` | `python3 -m app.mcp_servers.linkedin_server` | `LINKEDIN_CLIENT_ID`, `LINKEDIN_CLIENT_SECRET`, `LINKEDIN_ORG_ID` + autorizzazione OAuth (vedi sotto) | pubblica/gestisce post sulla Pagina aziendale |
 | `meta` | `python3 -m app.mcp_servers.meta_server` | `META_APP_ID`, `META_APP_SECRET` + autorizzazione OAuth (vedi sotto) | pubblica/gestisce post su Pagine Facebook e account Instagram Business collegati |
 | `google_ads` | `python3 -m app.mcp_servers.google_ads_server` | `GOOGLE_ADS_CLIENT_ID`, `GOOGLE_ADS_CLIENT_SECRET`, `GOOGLE_ADS_CUSTOMER_ID` + autorizzazione OAuth (vedi sotto) | report e gestione campagne (pausa/attiva, budget) su un account Google Ads |
-| `bman` | `python3 -m app.mcp_servers.bman_server` | `BMAN_DOMINIO`, `BMAN_USERNAME`, `BMAN_PASSWORD`, `BMAN_CLIENT_ID`, `BMAN_CLIENT_SECRET` (nessun OAuth da browser) | sola lettura su articoli, giacenze, clienti, punti fedeltà e documenti di un negozio Bman |
+| `bman` | `python3 -m app.mcp_servers.bman_server` | `BMAN_DOMINIO`, `BMAN_USERNAME`, `BMAN_PASSWORD`, `BMAN_CLIENT_ID`, `BMAN_CLIENT_SECRET` (nessun OAuth da browser) | lettura e scrittura su articoli, giacenze, clienti, punti fedeltà, ordini e documenti di un negozio Bman (scritture disattivabili con `BMAN_SOLA_LETTURA`) |
 | `custom` | manuale | — | qualsiasi server MCP stdio |
 
 ### SQLite cifrato (SQLCipher)
@@ -393,10 +393,10 @@ Tool esposti: `elenco_campagne`, `report_performance`, `metti_in_pausa_campagna`
 Server MCP custom incluso nel repo ([app/mcp_servers/bman_server.py](app/mcp_servers/bman_server.py))
 sulle "API per gestionali esterni" di Bman (REST; la specifica OpenAPI è pubblicata dal negozio
 stesso in `https://{dominio}.bman.it/dev/swagger/external/swagger.json`, la guida in
-`https://{dominio}.bman.it/dev/docs`). **Sola lettura**: le operazioni di scrittura che l'API
-offre (creare ordini, preventivi e documenti, rettificare giacenze, modificare articoli e
-clienti, eliminare codici fornitore) non sono esposte di proposito, perché spostano dati
-gestionali reali; si aggiungono solo se servono, una alla volta.
+`https://{dominio}.bman.it/dev/docs`). Legge e **scrive**: oltre alla consultazione espone le
+operazioni di scrittura dell'API (clienti, articoli, giacenze, ordini, preventivi, documenti,
+codici fornitore). Le scritture spostano dati gestionali reali e non si annullano via API: vedi
+"Scritture" più sotto.
 
 **Setup lato Bman**: da Bman, **Utilità → Impostazioni → Integrazione**, sezione **ApiREST**,
 crea un client: ottieni utente, password, **Client ID** e **Client Secret**. Il secret si vede
@@ -408,8 +408,11 @@ Secret → Salva. **Non c'è nessun consenso OAuth da fare nel browser**: il ser
 sé. Un server vale per **un solo negozio** (il token emesso per un negozio risponde 403 su un
 altro): per un secondo negozio crea un secondo server.
 
-Tool esposti: `configurazione`, `cerca_articoli`, `disponibilita_articolo`, `cerca_clienti`,
+Tool di lettura: `configurazione`, `cerca_articoli`, `disponibilita_articolo`, `cerca_clienti`,
 `cliente_per_partita_iva`, `fedelta_cliente`, `elenco_documenti`.
+Tool di scrittura: `rettifica_giacenza`, `crea_cliente`, `aggiorna_cliente`, `crea_articolo`,
+`aggiorna_articolo`, `codice_fornitore`, `crea_ordine` (anche preventivi), `crea_documento`,
+`crea_ordine_fornitore`, `crea_ordine_tra_depositi`.
 
 - **Token e rate limit**: il login (`POST /oauth/api/auth/login`) dà un access token JWT di **30
   minuti, senza refresh**, e l'API limita il login a **10 al minuto** per indirizzo. Il server
@@ -439,13 +442,60 @@ Tool esposti: `configurazione`, `cerca_articoli`, `disponibilita_articolo`, `cer
 - **Dati personali**: `cerca_clienti`, `cliente_per_partita_iva` e `fedelta_cliente` espongono
   anagrafiche (nome, indirizzo, email, telefono, codice fiscale). `cerca_clienti` esige almeno un
   criterio, perché senza filtri l'API restituirebbe l'intera anagrafica.
-- **Non ancora verificato dal vivo** (scritto sulla specifica OpenAPI e provato contro un Bman
-  simulato; da controllare al primo uso reale): il formato della risposta di
-  `config/nomecampoopzionale` (la specifica non lo descrive: si accettano le forme plausibili, e
-  se non si riconosce nulla i campi restano `opzionale1`…), l'operatore del filtro speciale `all`
-  di `cerca_articoli` (la specifica non lo indica: si usa `=`), i nomi esatti delle chiavi dei
-  filtri clienti (si assume che coincidano con i nomi dei campi della risposta) e la forma delle
-  risposte dei punti fedeltà.
+
+**Scritture.** Cosa fa il server per non fare danni:
+
+- Tutti gli strumenti di scrittura dicono nella descrizione che i dati sono reali e di chiedere
+  conferma all'utente; **`simula: true`** controlla tutto e mostra la richiesta che verrebbe
+  inviata **senza** chiamare Bman (nemmeno il login).
+- I campi si passano con i **nomi dell'API Bman** (`ragioneSociale`, `przc`, `idGruppoOrdine`…) in
+  un oggetto `dati`. Bman **ignora in silenzio** i campi che non conosce, quindi il server li
+  controlla prima sulla specifica e rifiuta quelli sconosciuti elencando i nomi ammessi (le
+  maiuscole non contano). I campi che gestisce il sistema (`punti`, `card`, `visibilita`…) sono
+  rifiutati sui clienti. Controlla anche i vincoli evidenti (quantità > 0, `comprezzi` 1 o 2,
+  righe non vuote, data di scadenza del preventivo, ecc.).
+- **Nessun nuovo invio automatico** dopo un errore di rete: se la connessione cade dopo l'invio il
+  messaggio dice **"ESITO INCERTO"** e di verificare in Bman prima di riprovare, perché un secondo
+  invio potrebbe duplicare un ordine o un movimento di magazzino. Gli errori di Bman tornano col
+  messaggio originale.
+- **`crea_ordine` non invia l'email al cliente** (per l'API l'invio è attivo di default): va
+  chiesto esplicitamente con `inviaMailOrdine: true`. Partono comunque webhook e PDF.
+- `aggiorna_articolo`: le liste (`tags`, `arrFoto`, `codiciAggiuntivi`, prezzi e provvigioni per
+  listino) **sostituiscono per intero** quelle presenti. La giacenza non si cambia da lì: c'è
+  `rettifica_giacenza` (porta la giacenza al valore indicato, non è una differenza).
+- `codice_fornitore` con `azione: elimina` e senza codice elimina **tutti** i codici di quella
+  coppia articolo/fornitore (il server lo segnala).
+- **Interruttore**: imposta `BMAN_SOLA_LETTURA=true` in Env extra del server per nascondere e
+  rifiutare tutte le scritture senza toccare il codice.
+- Un'utenza ApiREST può avere permessi più stretti di quelli dell'API: se Bman risponde 403 su una
+  scrittura, controlla i permessi dell'utente in Bman.
+
+**Verificato dal vivo sul negozio di prova** (e già gestito dal server):
+
+- Le descrizioni e i nomi di varianti/categorie arrivano con **ogni `&` sostituita da `x`**
+  (`xlt;p xgt;` = `<p>`, `xamp;egrave;` = `è`, `xpara;`/`xparc;` = parentesi): il server li
+  ripristina quando compare uno di questi segni.
+- **Giacenza e disponibilità valgono sempre 0 se non si indicano i depositi** (`id_depositi`): il
+  server, senza depositi, restituisce `null` e un avviso invece di un falso "esaurito". Si possono
+  fissare dei depositi predefiniti con `BMAN_DEPOSITI` (es. `1,2`) in Env extra.
+- Le categorie di primo livello hanno `idPadre = -1` (il server converte 0/omesso).
+- I filtri sui clienti accettano solo chiavi di una lista fissa, con maiuscole esatte; l'unica
+  verificata è `RagioneSociale`. Per la partita IVA c'è `cliente_per_partita_iva`.
+- Il filtro speciale `all` di `cerca_articoli` accetta `=` e `LIKE`, le parole si combinano in AND
+  e cerca anche nei campi opzionali. `campi_opzionali` risponde con un dizionario.
+- **Endpoint che rispondono 500 con corpo vuoto** (errore lato Bman, non dei parametri):
+  `configurazione` tipo `depositi` e `modalita_pagamento`, `fedelta_cliente` tipo `punti` e
+  `premi_ritirati`, ed `elenco_documenti` ogni volta che ci sono risultati. Vanno segnalati
+  all'assistenza Bman; il server riporta l'errore senza mascherarlo.
+
+**Non ancora verificato** (scritto sulla specifica OpenAPI e provato contro un Bman simulato):
+**tutte le scritture**, mai eseguite su un negozio reale. In particolare: se Bman si aspetta
+nei testi in scrittura (descrizioni, note) la stessa codifica strana che restituisce in lettura
+(si inviano testi normali); la forma del corpo di `aggiorna_cliente` (la specifica lo dichiara
+`multipart/form-data` con un campo `cliente`, ma il testo parla di JSON: si invia JSON e solo su
+un 415 si ripete come multipart); gli ID da usare per depositi, ragioni sociali e numerazioni (con
+`configurazione`, tenendo conto dei 500 sopra). Prima di usarle sul serio, prova ogni operazione
+con `simula: true` e poi con un dato di prova facilmente rimovibile.
 
 ## Struttura
 
