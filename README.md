@@ -373,20 +373,28 @@ Tool esposti: `elenco_campagne`, `report_performance`, `metti_in_pausa_campagna`
   `:generateKeywordHistoricalMetrics` direttamente sulla risorsa cliente. Lingua e paese di
   default sono italiano (`languageConstants/1004`) e Italia (`geoTargetConstants/2380`),
   sovrascrivibili per chiamata con i parametri `lingua`/`paese` (quest'ultimo accetta anche più
-  ID separati da virgola). **Il livello di accesso Explorer potrebbe non bastare** per questo
-  servizio (a differenza delle query di report/gestione campagne, già verificate con Explorer):
-  se Google risponde con un errore di permessi, va controllato/alzato il livello in Google
-  Cloud Console. Il nome del campo delle metriche in `metriche_storiche_parole_chiave` non è
-  verificato dal vivo (la documentazione ufficiale non mostra un esempio di risposta completo):
-  il codice prova `keywordMetrics` prima di `keywordIdeaMetrics`, da controllare al primo uso.
+  ID separati da virgola). **Verificato dal vivo (dicembre 2026)**: entrambi
+  i tool rispondono con volumi, concorrenza e fascia di CPC reali (es. `metriche_storiche_parole_chiave`
+  per "cuffie bluetooth" → ~60.500 ricerche/mese; `idee_parole_chiave` da "centralino voip" → 184
+  idee), quindi l'accesso di questo account al Keyword Planner funziona e i nomi dei campi della
+  risposta (il codice prova `keywordMetrics` e poi `keywordIdeaMetrics`) sono stati interpretati correttamente. Quale livello
+  di accesso (Explorer o Basic) lo renda possibile **non è stato determinato**: se su un altro
+  progetto Google risponde con un errore di permessi, controlla/alza il livello in Google Cloud
+  Console (vedi sotto per i requisiti del Basic).
   Entrambi i tool impostano esplicitamente `keywordPlanNetwork: GOOGLE_SEARCH`: senza, il
   default di Google è "Ricerca + partner", che gonfia i volumi rispetto alla sola Ricerca
   Google (confermato dalla documentazione ufficiale).
-- **Non ancora verificato dal vivo**: nessun account Google Ads disponibile al momento di
-  scrivere questo codice. Scritto secondo la documentazione ufficiale della Google Ads API
-  (GAQL via `googleAds:search`, mutate via `campaigns:mutate`/`campaignBudgets:mutate`), da
-  controllare al primo uso reale — in particolare i nomi dei campi nella risposta JSON REST
-  (camelCase, es. `advertisingChannelType`).
+- **Verificato dal vivo**: report, elenco campagne e Keyword Planner (vedi sopra). Le mutate
+  (pausa/attiva, budget) agiscono sull'account reale e vanno provate con una campagna di prova.
+
+**Livello Basic e verifica del marchio OAuth.** Se Google scrive (email del progetto Cloud) che il
+*Basic Access* richiede "un profilo di marchio OAuth verificato", non è un problema dell'hub ma
+della configurazione del progetto Cloud: in Google Auth Platform → **Branding** servono una
+pagina iniziale il cui **dominio sia verificato in Search Console** (con un account che sia
+proprietario del progetto) e un link a una **privacy policy pubblicata su quel dominio**; poi si
+preme "Ho risolto i problemi" e si attende la verifica di Google. Dal punto di vista
+dell'utente Keyword Planner funziona comunque (vedi sopra): controllare con una chiamata reale
+prima di dare per bloccato qualcosa solo perché è arrivata un'email.
 
 ### Bman (articoli, clienti, documenti)
 
@@ -469,6 +477,29 @@ Tool di scrittura: `rettifica_giacenza`, `crea_cliente`, `aggiorna_cliente`, `cr
   rifiutare tutte le scritture senza toccare il codice.
 - Un'utenza ApiREST può avere permessi più stretti di quelli dell'API: se Bman risponde 403 su una
   scrittura, controlla i permessi dell'utente in Bman.
+
+**Preventivi e documenti.** `crea_documento` esclude di proposito ordini e preventivi (lo dice la
+specifica): per un **preventivo** si usa `crea_ordine` con `tipo: "preventivo"`, che chiama
+`POST /documents/createquotation` con lo stesso carrello di `createorder` e richiede in più
+`dataScadenzaPreventivo`; Bman non conferma lo stato, non "invia" e genera solo il PDF. Se qualcuno
+segnala "non si possono creare preventivi", è quasi sempre questo equivoco: prima di dubitare dello
+strumento si prova `crea_ordine` con `simula: true` e si legge l'errore esatto.
+
+**Dove sta la documentazione.** La pagina `https://{dominio}.bman.it/dev/docs` è un'app che
+disegna nel browser il file `https://{dominio}.bman.it/dev/swagger/external/swagger.json`
+(l'HTML della pagina non contiene i testi): la fonte da leggere e da citare è quel file
+(`paths → /endpoint → post → description / requestBody`). **La specifica evolve**: dopo la prima
+stesura Bman l'ha modificata (per `updateAnagrafica` ora si inviano **solo i campi da cambiare**,
+quelli non indicati restano invariati; per riportare IVA o categoria sconto al valore predefinito
+si indica `idIva: 0` / `idCategoriaSconto: 0`; la lista foto ha regole di sostituzione proprie).
+Riscaricala quando un'operazione si comporta diversamente dal previsto e confronta con
+`diff`. Le chiavi ammesse in scrittura sono in [app/mcp_servers/bman_campi.py](app/mcp_servers/bman_campi.py):
+vanno aggiornate se la specifica aggiunge campi.
+
+**Un server per negozio, e più installazioni.** Ogni server Bman dell'hub vale per un solo dominio
+(`3rdfloordesigns` → `3rdfloordesigns.bman.it`; il dominio può iniziare con una cifra). Lo stesso
+codice può girare su più installazioni dell'hub (es. una per cliente): ognuna ha il proprio token
+in `DATA_DIR/creds` e le proprie credenziali ApiREST.
 
 **Verificato dal vivo sul negozio di prova** (e già gestito dal server):
 
@@ -619,4 +650,32 @@ Caricare `app/` via scp ed estrarre in `/opt/mcphub`, poi `sudo systemctl restar
   (1) e usare swap, o salire di taglia.
 - **Token**: solo URL-safe (niente `%`, `£`, `^`). Generare con
   `python -c "import secrets;print(secrets.token_urlsafe(32))"`.
-```
+- **Libreria `mcp` limitata alla serie 1.x** (`mcp>=1.28,<2` in `requirements.txt`): la 2.x ha
+  tolto i decoratori `@app.list_tools()` / `@app.call_tool()` usati dai server custom (Bman,
+  Meta, LinkedIn, Google Ads, WooCommerce, SQLCipher). Sintomo di una ricostruzione che ha
+  installato la 2.x: **"Testa connessione" → "Handshake fallito: Sessione MCP terminata"** su
+  tutti i server custom (il processo muore all'avvio con `AttributeError: 'Server' object has no
+  attribute 'list_tools'`; nei log dell'hub si vede la richiesta `initialize` senza risposta).
+  Verifica con `docker exec <container> pip show mcp` (deve dire 1.x); se dopo l'aggiornamento
+  del codice resta la 2.x, ricostruisci con `docker compose build --no-cache`. Per vedere l'errore
+  vero di un server che non parte, lancialo a mano nel container, con le sue variabili d'ambiente
+  (per Bman: `BMAN_DOMINIO`, `BMAN_USERNAME`, `BMAN_PASSWORD`, `BMAN_CLIENT_ID`,
+  `BMAN_CLIENT_SECRET`): `python3 -m app.mcp_servers.bman_server --server-id prova`, poi incolla
+  `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`;
+  se risponde con `serverInfo` il processo parte, altrimenti stampa il traceback.
+- **Salvare un server riavvia il suo pool di processi**: `save_server` chiude il pool caldo, così
+  le nuove variabili d'ambiente (credenziali, `GOOGLE_ADS_API_VERSION`, `BMAN_DEPOSITI`, ecc.)
+  valgono subito, senza riavviare il container.
+- **Lezioni comuni ai connettori custom** (ognuna è costata un bug reale):
+  - **Non mascherare gli errori veri dell'API**: riportare il messaggio originale (con segreti
+    oscurati) e aggiungere un suggerimento, non sostituirlo con un testo generico.
+  - **Un campo di scadenza assente non vuol dire "scaduto"**: se manca `expires_in` si assume una
+    durata breve, non zero (Meta, Google, Bman).
+  - **Verificare i fatti dell'API dal vivo prima di scriverli come certi**: filtri, direzioni di
+    ordinamento (`getAnagrafiche` 0/1 vs `getDocumenti` 1/2), valori che sembrano un default ma
+    non lo sono (giacenza a 0 senza depositi, metriche "ultimi 7 giorni" che erano i totali).
+  - **Le versioni delle API sono sovrascrivibili da env** (`GOOGLE_ADS_API_VERSION`, `META_API_VERSION`): Google ne ritira una dopo pochi mesi.
+  - **Le scritture su sistemi reali**: dire nella descrizione dello strumento che l'azione è
+    reale, offrire una simulazione, non rifare l'invio dopo un errore di rete.
+  - **Un `500` con corpo vuoto è un errore dell'altra parte**: non si risolve riprovando; va
+    documentato (README) e segnalato a chi gestisce l'API.

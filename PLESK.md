@@ -84,6 +84,12 @@ docker compose up -d --build
 
 Altrimenti `git pull` al posto di "Estrai ora". La cartella dati non viene toccata dal rebuild.
 
+Dopo il rebuild controlla che la libreria `mcp` sia la serie 1.x: `docker exec mcphub pip show mcp`
+(`requirements.txt` la limita a `<2`; con la 2.x tutti i server custom partono e muoiono subito, e
+"Testa connessione" dice "Handshake fallito: Sessione MCP terminata"). Se Docker ha riusato uno
+strato in cache con la versione vecchia, ricostruisci con `docker compose build --no-cache` e poi
+`docker compose up -d`.
+
 **Prima volta con compose** su un'installazione avviata a mano con `docker run`: compose non
 può riusare un container che non ha creato. Rimuovilo prima (i dati restano sull'host):
 
