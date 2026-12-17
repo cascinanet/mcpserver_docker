@@ -412,7 +412,8 @@ Tool di lettura: `configurazione`, `cerca_articoli`, `disponibilita_articolo`, `
 `cliente_per_partita_iva`, `fedelta_cliente`, `elenco_documenti`.
 Tool di scrittura: `rettifica_giacenza`, `crea_cliente`, `aggiorna_cliente`, `crea_articolo`,
 `aggiorna_articolo`, `codice_fornitore`, `crea_ordine` (anche preventivi), `crea_documento`,
-`crea_ordine_fornitore`, `crea_ordine_tra_depositi`, `crea_rate`.
+`crea_ordine_fornitore`, `crea_ordine_tra_depositi`, `crea_rate`, `finalizza_documento`,
+`finalizza_vendita`.
 
 - **Token e rate limit**: il login (`POST /oauth/api/auth/login`) dà un access token JWT di **30
   minuti, senza refresh**, e l'API limita il login a **10 al minuto** per indirizzo. Il server
@@ -500,10 +501,12 @@ con `simula: true` e poi con un dato di prova facilmente rimovibile.
 **Aggiunte di dicembre 2026** (nuovi endpoint della specifica, non ancora provati sul negozio):
 `configurazione` tipo `gruppi_utenti` (gli ID per `idGruppoOrdine`, `idGruppoMittente`,
 `idGruppoDestinatario`) e `template_preventivi` (l'ID per `idTemplatePreventivo` in
-`crea_ordine` tipo preventivo), e `crea_rate` (`POST /documents/crearate`). Il campo `come` di
-`crea_rate` si invia come testo (`Auto`, `Manuale`, ...): se Bman lo rifiutasse, potrebbe volere
-il numero dell'enum. Non sono ancora coperti `finalizedocument` e `finalizesale`: la parte della
-specifica con i loro schemi non era leggibile, e sono operazioni fiscali da non scrivere a intuito.
+`crea_ordine` tipo preventivo); `crea_rate` (`POST /documents/crearate`); `finalizza_documento`
+(`POST /documents/finalizedocument`: fatture, DDT, note di credito, ricevute fiscali e passivi) e
+`finalizza_vendita` (`POST /documents/finalizesale`: scontrini, corrispettivi, carichi, resi,
+danneggiamenti, scambi). Un documento creato con `crea_documento` resta aperto finché non viene
+finalizzato: la finalizzazione assegna numero e data definitivi e movimenta il magazzino. Nei
+pagamenti, cassa e conto corrente non usati valgono -1 (il server li imposta se mancano).
 
 ## Struttura
 

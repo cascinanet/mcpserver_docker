@@ -89,9 +89,7 @@ ORDINE = {
         "spedizioneIndirizzo", "spedizioneCivico", "spedizioneCap", "spedizioneComune",
         "spedizioneProvincia", "spedizioneNazione", "spedizioneTelefono", "spedizioneEmail",
         "inviaMailOrdine", "idModalitaPagamento", "statoPagamento", "idCoupon", "totaleIvato",
-        # Solo preventivi: ID da config/templatepreventivi (nome ricavato dalla descrizione dell'endpoint,
-        # perché la parte della specifica con OrdineShopDTO non era leggibile al momento dell'aggiunta).
-        "idTemplatePreventivo")},
+        "idTemplatePreventivo")},  # solo preventivi: ID da config/templatepreventivi
     "oggetti": Lista({k: None for k in (
         "codice", "descrizione", "qt", "prezzoNetto", "prezzoIvato", "prezzoConfrontoNetto",
         "prezzoConfrontoIvato", "iva", "codiceIva", "idAnagrafica", "idAnagraficaVariante", "taglia",
@@ -119,3 +117,6 @@ ORDINE_FORNITORE = {
 
 ORDINE_TRA_DEPOSITI = {k: None for k in ("idGruppoMittente", "idGruppoDestinatario", "idUtente", "idRighe")}
 ORDINE_TRA_DEPOSITI["righeQuantita"] = "mappa"
+
+# Un pagamento di finalizesale (e di finalizedocument per ricevuta fiscale e nota di credito semplificata).
+PAGAMENTI = Lista({k: None for k in ("idModalita", "importo", "modalitaPagamento", "idCassa", "idCc", "idPos", "rispostaPos")})
