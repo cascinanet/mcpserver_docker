@@ -88,7 +88,10 @@ ORDINE = {
         "nonImpegnareArticoli", "spedizioneIDSede", "spedizioneNome", "spedizioneCognome",
         "spedizioneIndirizzo", "spedizioneCivico", "spedizioneCap", "spedizioneComune",
         "spedizioneProvincia", "spedizioneNazione", "spedizioneTelefono", "spedizioneEmail",
-        "inviaMailOrdine", "idModalitaPagamento", "statoPagamento", "idCoupon", "totaleIvato")},
+        "inviaMailOrdine", "idModalitaPagamento", "statoPagamento", "idCoupon", "totaleIvato",
+        # Solo preventivi: ID da config/templatepreventivi (nome ricavato dalla descrizione dell'endpoint,
+        # perché la parte della specifica con OrdineShopDTO non era leggibile al momento dell'aggiunta).
+        "idTemplatePreventivo")},
     "oggetti": Lista({k: None for k in (
         "codice", "descrizione", "qt", "prezzoNetto", "prezzoIvato", "prezzoConfrontoNetto",
         "prezzoConfrontoIvato", "iva", "codiceIva", "idAnagrafica", "idAnagraficaVariante", "taglia",

@@ -453,6 +453,8 @@ def _tipo_documento(valore) -> int:
 
 _CONFIG = {
     "depositi": ("/api/config/depositi", ()),
+    "gruppi_utenti": ("/api/config/gruppiutenti", ()),
+    "template_preventivi": ("/api/config/templatepreventivi", ()),
     "categorie": ("/api/config/categorie", ("id_padre",)),
     "campi_opzionali": ("/api/config/nomecampoopzionale", ("indice_campo",)),
     "listini_sconto": ("/api/config/listinisconto", ()),
@@ -956,6 +958,46 @@ async def _crea_ordine_fornitore(args: dict) -> dict:
         "nota": "L'ordine è numerato e inviato; a Bman non risulta nessuna email al fornitore né il PDF."})
 
 
+_COME_RATE = {"auto": "Auto", "manuale": "Manuale", "segna_come_pagata": "SegnaComePagata",
+              "abbuono": "Abbuono", "storno": "Storno"}
+
+
+async def _crea_rate(args: dict) -> dict:
+    come = _COME_RATE.get(str(args.get("come") or "").strip().lower())
+    if come is None:
+        raise ValueError(f"'come' deve essere uno tra: {', '.join(_COME_RATE)}.")
+    if args.get("id_documento") is None or args.get("tipo_documento") is None:
+        raise ValueError("Servono 'id_documento' e 'tipo_documento' (vedi elenco_documenti).")
+    corpo = {"idDocumento": _intero(args["id_documento"], "id_documento"),
+             "tipoDocumento": _tipo_documento(args["tipo_documento"]), "come": come}
+    if args.get("importo") is not None:
+        corpo["importo"] = _numero(args["importo"], "importo", strettamente_positivo=True)
+    for src, dst in (("id_modalita_pagamento", "idModalitaPagamento"), ("id_cassa", "idCassa"),
+                     ("id_conto_corrente", "idContoCorrente"), ("id_gruppo_scadenze", "idGruppoScadenze")):
+        if args.get(src) is not None:
+            corpo[dst] = _intero(args[src], src)
+    for src, dst in (("data_scadenza", "dataScadenza"), ("data_pagamento", "dataPagamento")):
+        if args.get(src):
+            _data_ora(args[src], src)
+            corpo[dst] = args[src]
+    if come in ("Manuale", "SegnaComePagata") and not corpo.get("dataScadenza"):
+        raise ValueError(f"Con come='{args['come']}' serve 'data_scadenza'.")
+    if args.get("pagata") is not None:
+        if come != "Manuale":
+            raise ValueError("'pagata' vale solo con come='manuale'.")
+        corpo["pagata"] = bool(args["pagata"])
+    if come == "Storno":
+        ids = args.get("id_rate_da_stornare")
+        if not isinstance(ids, list) or not ids:
+            raise ValueError("Con come='storno' serve 'id_rate_da_stornare': gli ID delle rate non pagate dei documenti speculari.")
+        corpo["idRateDaStornare"] = [_intero(x, "id_rate_da_stornare") for x in ids]
+    elif args.get("id_rate_da_stornare"):
+        raise ValueError("'id_rate_da_stornare' vale solo con come='storno'.")
+    return await _esegui(args, "POST", "/documents/crearate", corpo, riepilogo=lambda r: {
+        "id_rate": (r or {}).get("idRate"), "id_rate_residue": (r or {}).get("idRateResidue"),
+        "importo_stornato": (r or {}).get("importoStornato")})
+
+
 async def _crea_ordine_tra_depositi(args: dict) -> dict:
     dati = _dati(args, campi.ORDINE_TRA_DEPOSITI)
     _richiedi(dati, "idGruppoMittente", "idGruppoDestinatario")
@@ -979,7 +1021,8 @@ _SIMULA = {"type": "boolean", "description": "true = controlla e mostra la richi
 TOOLS = [
     types.Tool(
         name="configurazione",
-        description="Dati di riferimento del negozio Bman: depositi, categorie, etichette dei campi opzionali "
+        description="Dati di riferimento del negozio Bman: depositi, gruppi di utenti (gli ID da usare come idGruppoOrdine, "
+                    "idGruppoMittente e idGruppoDestinatario negli ordini), template dei preventivi, categorie, etichette dei campi opzionali "
                     "degli articoli, listini e categorie sconto, tag, ragioni sociali, numerazioni, varianti, "
                     "conti correnti, modalità di pagamento. Serve per trovare gli ID da usare negli altri strumenti.",
         inputSchema={
@@ -1175,7 +1218,8 @@ TOOLS = [
                     "'dati': riferimento*, idGruppoOrdine* (deposito che riceve), comprezzi* (1 prezzi ivati, 2 netti), cliID (o cliCodFiscale/cliPIva/cliEmail "
                     "e dati cli...: il cliente viene creato se manca), oggetti* (righe: codice o idAnagrafica, descrizione*, qt, prezzoIvato/prezzoNetto, iva), "
                     "idModalitaPagamento, statoPagamento (1 non pagato, 2 pagato), spedizione... (spedizioneIDSede, spedizioneNome...), note, noteInterne, "
-                    "dataScadenzaPreventivo (obbligatoria per i preventivi), nonImpegnareArticoli. " + _AVVISO,
+                    "dataScadenzaPreventivo (obbligatoria per i preventivi), idTemplatePreventivo (solo preventivi: vedi configurazione "
+                    "tipo='template_preventivi'), nonImpegnareArticoli. Gli ID per idGruppoOrdine: configurazione tipo='gruppi_utenti'. " + _AVVISO,
         inputSchema={"type": "object", "required": ["dati"], "properties": {
             "tipo": {"type": "string", "enum": ["ordine", "preventivo"], "description": "Default ordine."},
             "dati": {"type": "object", "description": "Il carrello, con i nomi dei campi dell'API Bman."},
@@ -1209,6 +1253,28 @@ TOOLS = [
             "dati": {"type": "object", "description": "L'ordine, con i nomi dei campi dell'API Bman."},
             "simula": _SIMULA}},
     ),
+    types.Tool(
+        name="crea_rate",
+        description="Crea le rate di pagamento di un documento già esistente (fattura, nota di credito, ...; non ordini né preventivi). "
+                    "Modi: 'auto' (dal gruppo scadenze), 'manuale' (una rata, eventualmente già pagata), 'segna_come_pagata' "
+                    "(una rata che salda il dovuto), 'abbuono' (salda con la modalità abbuono, senza movimento di cassa; importo "
+                    "facoltativo, default il residuo), 'storno' (compensa con le rate non pagate dei documenti speculari). "
+                    "Gli ID di modalità di pagamento e conti correnti si trovano con 'configurazione'. " + _AVVISO,
+        inputSchema={"type": "object", "required": ["come", "id_documento", "tipo_documento"], "properties": {
+            "come": {"type": "string", "enum": list(_COME_RATE), "description": "Modo di creazione delle rate."},
+            "id_documento": {"type": "integer", "description": "ID del documento (vedi elenco_documenti)."},
+            "tipo_documento": {"type": ["integer", "string"], "description": "Codice o nome del tipo, come in elenco_documenti."},
+            "importo": {"type": "number", "description": "Importo della rata (manuale, segna_come_pagata, abbuono)."},
+            "id_modalita_pagamento": {"type": "integer", "description": "ID della modalità di pagamento (configurazione tipo='modalita_pagamento')."},
+            "id_cassa": {"type": "integer", "description": "ID della cassa, per i pagamenti in contanti."},
+            "id_conto_corrente": {"type": "integer", "description": "ID del conto corrente (configurazione tipo='conti_correnti')."},
+            "id_gruppo_scadenze": {"type": "integer", "description": "ID del gruppo scadenze (modo 'auto')."},
+            "data_scadenza": {"type": "string", "description": "Scadenza ISO (es. 2026-12-31), obbligatoria per 'manuale' e 'segna_come_pagata'."},
+            "pagata": {"type": "boolean", "description": "Solo 'manuale': true se la rata è già pagata."},
+            "data_pagamento": {"type": "string", "description": "Data del pagamento ISO, per le rate pagate."},
+            "id_rate_da_stornare": {"type": "array", "items": {"type": "integer"}, "description": "Solo 'storno': ID delle rate non pagate da compensare."},
+            "simula": _SIMULA}},
+    ),
 ]
 
 _DISPATCH = {
@@ -1229,11 +1295,12 @@ _DISPATCH = {
     "crea_documento": _crea_documento,
     "crea_ordine_fornitore": _crea_ordine_fornitore,
     "crea_ordine_tra_depositi": _crea_ordine_tra_depositi,
+    "crea_rate": _crea_rate,
 }
 
 SCRITTURE = frozenset({"rettifica_giacenza", "crea_cliente", "aggiorna_cliente", "crea_articolo", "aggiorna_articolo",
                        "codice_fornitore", "crea_ordine", "crea_documento", "crea_ordine_fornitore",
-                       "crea_ordine_tra_depositi"})
+                       "crea_ordine_tra_depositi", "crea_rate"})
 
 
 def _sanitize(message: str) -> str:
