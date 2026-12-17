@@ -453,6 +453,8 @@ def _tipo_documento(valore) -> int:
 
 _CONFIG = {
     "depositi": ("/api/config/depositi", ()),
+    "gruppi_utenti": ("/api/config/gruppiutenti", ()),
+    "template_preventivi": ("/api/config/templatepreventivi", ()),
     "categorie": ("/api/config/categorie", ("id_padre",)),
     "campi_opzionali": ("/api/config/nomecampoopzionale", ("indice_campo",)),
     "listini_sconto": ("/api/config/listinisconto", ()),
@@ -956,6 +958,123 @@ async def _crea_ordine_fornitore(args: dict) -> dict:
         "nota": "L'ordine è numerato e inviato; a Bman non risulta nessuna email al fornitore né il PDF."})
 
 
+_COME_RATE = {"auto": "Auto", "manuale": "Manuale", "segna_come_pagata": "SegnaComePagata",
+              "abbuono": "Abbuono", "storno": "Storno"}
+
+
+async def _crea_rate(args: dict) -> dict:
+    come = _COME_RATE.get(str(args.get("come") or "").strip().lower())
+    if come is None:
+        raise ValueError(f"'come' deve essere uno tra: {', '.join(_COME_RATE)}.")
+    if args.get("id_documento") is None or args.get("tipo_documento") is None:
+        raise ValueError("Servono 'id_documento' e 'tipo_documento' (vedi elenco_documenti).")
+    corpo = {"idDocumento": _intero(args["id_documento"], "id_documento"),
+             "tipoDocumento": _tipo_documento(args["tipo_documento"]), "come": come}
+    if args.get("importo") is not None:
+        corpo["importo"] = _numero(args["importo"], "importo", strettamente_positivo=True)
+    for src, dst in (("id_modalita_pagamento", "idModalitaPagamento"), ("id_cassa", "idCassa"),
+                     ("id_conto_corrente", "idContoCorrente"), ("id_gruppo_scadenze", "idGruppoScadenze")):
+        if args.get(src) is not None:
+            corpo[dst] = _intero(args[src], src)
+    for src, dst in (("data_scadenza", "dataScadenza"), ("data_pagamento", "dataPagamento")):
+        if args.get(src):
+            _data_ora(args[src], src)
+            corpo[dst] = args[src]
+    if come in ("Manuale", "SegnaComePagata") and not corpo.get("dataScadenza"):
+        raise ValueError(f"Con come='{args['come']}' serve 'data_scadenza'.")
+    if args.get("pagata") is not None:
+        if come != "Manuale":
+            raise ValueError("'pagata' vale solo con come='manuale'.")
+        corpo["pagata"] = bool(args["pagata"])
+    if come == "Storno":
+        ids = args.get("id_rate_da_stornare")
+        if not isinstance(ids, list) or not ids:
+            raise ValueError("Con come='storno' serve 'id_rate_da_stornare': gli ID delle rate non pagate dei documenti speculari.")
+        corpo["idRateDaStornare"] = [_intero(x, "id_rate_da_stornare") for x in ids]
+    elif args.get("id_rate_da_stornare"):
+        raise ValueError("'id_rate_da_stornare' vale solo con come='storno'.")
+    return await _esegui(args, "POST", "/documents/crearate", corpo, riepilogo=lambda r: {
+        "id_rate": (r or {}).get("idRate"), "id_rate_residue": (r or {}).get("idRateResidue"),
+        "importo_stornato": (r or {}).get("importoStornato")})
+
+
+def _pagamenti(args: dict) -> list[dict] | None:
+    """Pagamenti con i nomi dell'API. Cassa e conto corrente valgono -1 quando non servono (non 0,
+    che per Bman è un ID): se mancano si mettono a -1, così come idPos a 0 (nessun POS)."""
+    if args.get("pagamenti") in (None, []):
+        return None
+    pagamenti = _normalizza(args["pagamenti"], campi.PAGAMENTI, "pagamenti")
+    for i, p in enumerate(pagamenti):
+        if p.get("idModalita") is None:
+            raise ValueError(f"'pagamenti[{i}].idModalita' è obbligatorio (vedi configurazione tipo='modalita_pagamento'; "
+                             "-11 = non riscosso, -5 = buono di reso).")
+        _intero(p["idModalita"], f"pagamenti[{i}].idModalita")
+        if p.get("importo") is None:
+            if i != len(pagamenti) - 1:
+                raise ValueError(f"'pagamenti[{i}].importo' si può omettere solo nell'ultimo pagamento (vale il residuo).")
+        else:
+            _numero(p["importo"], f"pagamenti[{i}].importo", minimo=0)
+        p.setdefault("idCassa", -1)
+        p.setdefault("idCc", -1)
+        p.setdefault("idPos", 0)
+    return pagamenti
+
+
+def _corpo_finalizza(args: dict) -> dict:
+    if args.get("id_documento") is None or args.get("id_utente") is None:
+        raise ValueError("Servono 'id_documento' e 'id_utente' (l'utente a cui nome si registra il movimento di magazzino).")
+    return {"idDocumento": _intero(args["id_documento"], "id_documento"), "idUtente": _intero(args["id_utente"], "id_utente")}
+
+
+def _passi(r: dict) -> dict:
+    return {"passi_non_eseguiti": r.get("passiNonEseguiti") or None}
+
+
+async def _finalizza_documento(args: dict) -> dict:
+    corpo = _corpo_finalizza(args)
+    for src, dst in (("numero_documento_fornitore", "numeroDocumentoFornitore"), ("causale", "causale")):
+        if args.get(src):
+            corpo[dst] = str(args[src]).strip()
+    if args.get("data_documento_fornitore"):
+        _data_ora(args["data_documento_fornitore"], "data_documento_fornitore")
+        corpo["dataDocumentoFornitore"] = args["data_documento_fornitore"]
+    for src, dst in (("continua_senza_codice_fiscale", "continuaSenzaCodiceFiscale"), ("continua_senza_rate", "continuaSenzaRate")):
+        if args.get(src) is not None:
+            corpo[dst] = bool(args[src])
+    pagamenti = _pagamenti(args)
+    if pagamenti:
+        corpo["pagamenti"] = pagamenti
+
+    def riepilogo(r):
+        r = r or {}
+        return {"id_documento": r.get("idDocumento"), "tipo": TIPI_DOCUMENTO.get(r.get("tipoDocumento"), r.get("tipoDocumento")),
+                "numero": r.get("strNumero") or r.get("numero"), "data": r.get("dataDoc"), "protocollo": r.get("protocollo") or None,
+                "magazzino_movimentato": r.get("esito"), "id_operazione_magazzino": r.get("idOperazione"), **_passi(r)}
+    return await _esegui(args, "POST", "/documents/finalizedocument", corpo, riepilogo=riepilogo)
+
+
+async def _finalizza_vendita(args: dict) -> dict:
+    corpo = _corpo_finalizza(args)
+    pagamenti = _pagamenti(args)
+    if pagamenti:
+        corpo["pagamenti"] = pagamenti
+    for src, dst in (("id_cassa_emissione", "idCassaEmissione"), ("id_deposito_scambio", "idDepositoScambio")):
+        if args.get(src) is not None:
+            corpo[dst] = _intero(args[src], src)
+
+    def riepilogo(r):
+        r = r or {}
+        out = {"id_documento": r.get("idDocumento"), "tipo": TIPI_DOCUMENTO.get(r.get("tipoDocumento"), r.get("tipoDocumento")),
+               "numero": r.get("strNumero") or r.get("numero"), "data": r.get("dataDoc"),
+               "magazzino_movimentato": r.get("esito"), "id_operazione_magazzino": r.get("idOperazione"),
+               "id_buoni_reso": r.get("idBuoniReso") or None, **_passi(r)}
+        if r.get("errore"):
+            out["attenzione"] = (f"Pagamento non riuscito: {r['errore']} (cassa/conto {r.get('intErrore')}). Il documento è "
+                                 "comunque numerato e il magazzino movimentato, ma senza rata: crearla con crea_rate.")
+        return out
+    return await _esegui(args, "POST", "/documents/finalizesale", corpo, riepilogo=riepilogo)
+
+
 async def _crea_ordine_tra_depositi(args: dict) -> dict:
     dati = _dati(args, campi.ORDINE_TRA_DEPOSITI)
     _richiedi(dati, "idGruppoMittente", "idGruppoDestinatario")
@@ -979,7 +1098,8 @@ _SIMULA = {"type": "boolean", "description": "true = controlla e mostra la richi
 TOOLS = [
     types.Tool(
         name="configurazione",
-        description="Dati di riferimento del negozio Bman: depositi, categorie, etichette dei campi opzionali "
+        description="Dati di riferimento del negozio Bman: depositi, gruppi di utenti (gli ID da usare come idGruppoOrdine, "
+                    "idGruppoMittente e idGruppoDestinatario negli ordini), template dei preventivi, categorie, etichette dei campi opzionali "
                     "degli articoli, listini e categorie sconto, tag, ragioni sociali, numerazioni, varianti, "
                     "conti correnti, modalità di pagamento. Serve per trovare gli ID da usare negli altri strumenti.",
         inputSchema={
@@ -1175,7 +1295,8 @@ TOOLS = [
                     "'dati': riferimento*, idGruppoOrdine* (deposito che riceve), comprezzi* (1 prezzi ivati, 2 netti), cliID (o cliCodFiscale/cliPIva/cliEmail "
                     "e dati cli...: il cliente viene creato se manca), oggetti* (righe: codice o idAnagrafica, descrizione*, qt, prezzoIvato/prezzoNetto, iva), "
                     "idModalitaPagamento, statoPagamento (1 non pagato, 2 pagato), spedizione... (spedizioneIDSede, spedizioneNome...), note, noteInterne, "
-                    "dataScadenzaPreventivo (obbligatoria per i preventivi), nonImpegnareArticoli. " + _AVVISO,
+                    "dataScadenzaPreventivo (obbligatoria per i preventivi), idTemplatePreventivo (solo preventivi: vedi configurazione "
+                    "tipo='template_preventivi'), nonImpegnareArticoli. Gli ID per idGruppoOrdine: configurazione tipo='gruppi_utenti'. " + _AVVISO,
         inputSchema={"type": "object", "required": ["dati"], "properties": {
             "tipo": {"type": "string", "enum": ["ordine", "preventivo"], "description": "Default ordine."},
             "dati": {"type": "object", "description": "Il carrello, con i nomi dei campi dell'API Bman."},
@@ -1209,6 +1330,65 @@ TOOLS = [
             "dati": {"type": "object", "description": "L'ordine, con i nomi dei campi dell'API Bman."},
             "simula": _SIMULA}},
     ),
+    types.Tool(
+        name="finalizza_documento",
+        description="Finalizza (chiude) un documento già creato: fattura, DDT, nota di credito, ricevuta fiscale e i corrispondenti "
+                    "passivi. Assegna numero e data DEFINITIVI, scrive totali, movimenta il magazzino e aggiorna i collegamenti (DDT "
+                    "fatturati, seriali). Scontrini, corrispettivi, carichi, resi, danneggiamenti e scambi si chiudono con "
+                    "finalizza_vendita. Per fatture e note di credito servono prima le rate (crea_rate), salvo continua_senza_rate. " + _AVVISO,
+        inputSchema={"type": "object", "required": ["id_documento", "id_utente"], "properties": {
+            "id_documento": {"type": "integer", "description": "ID del documento da finalizzare (es. da crea_documento)."},
+            "id_utente": {"type": "integer", "description": "ID dell'utente che finalizza: il movimento di magazzino va a suo nome, nel suo deposito."},
+            "numero_documento_fornitore": {"type": "string", "description": "Solo passivi: numero del documento del fornitore (obbligatorio se non già salvato)."},
+            "data_documento_fornitore": {"type": "string", "description": "Solo passivi: data ISO del documento del fornitore."},
+            "causale": {"type": "string", "description": "Causale del documento (fatture, DDT, note di credito)."},
+            "continua_senza_codice_fiscale": {"type": "boolean", "description": "true = chiude la fattura anche se il cliente/fornitore italiano non ha codice fiscale."},
+            "continua_senza_rate": {"type": "boolean", "description": "true = chiude anche se le rate non coprono il totale (o non ci sono)."},
+            "pagamenti": {"type": "array", "description": "Solo ricevuta fiscale e nota di credito semplificata: come in finalizza_vendita.",
+                          "items": {"type": "object"}},
+            "simula": _SIMULA}},
+    ),
+    types.Tool(
+        name="finalizza_vendita",
+        description="Chiude una vendita o un movimento di magazzino già creato: scontrino, corrispettivo, vendita senza documento, carico, "
+                    "reso, reso corrispettivo, reso cliente senza documento, reso a fornitore, danneggiamenti, scambio. Assegna numero e data "
+                    "DEFINITIVI, movimenta il magazzino, crea rate e pagamenti e accredita i punti fedeltà. Per scontrino, corrispettivo, "
+                    "vendita senza documento e carico i pagamenti devono coprire il totale. " + _AVVISO,
+        inputSchema={"type": "object", "required": ["id_documento", "id_utente"], "properties": {
+            "id_documento": {"type": "integer", "description": "ID del documento da chiudere (es. da crea_documento)."},
+            "id_utente": {"type": "integer", "description": "ID dell'utente che chiude: il movimento di magazzino va a suo nome, nel suo deposito."},
+            "pagamenti": {"type": "array", "description": "Un elemento per modalità di pagamento, con i nomi dell'API: idModalita* (vedi configurazione "
+                                                          "tipo='modalita_pagamento'; -11 non riscosso, -5 buono di reso), importo (omettibile solo "
+                                                          "nell'ultimo: vale il residuo), idCassa (contanti), idCc (conto corrente), idPos, rispostaPos, "
+                                                          "modalitaPagamento. Sostituiscono i pagamenti già presenti. Per i resi uno solo; per reso a "
+                                                          "fornitore, danneggiamenti e scambio può restare vuoto.",
+                          "items": {"type": "object"}},
+            "id_cassa_emissione": {"type": "integer", "description": "ID della cassa che emette il documento (arrotondamenti del resto in contanti)."},
+            "id_deposito_scambio": {"type": "integer", "description": "Solo scambio: ID del deposito che riceve la merce."},
+            "simula": _SIMULA}},
+    ),
+    types.Tool(
+        name="crea_rate",
+        description="Crea le rate di pagamento di un documento già esistente (fattura, nota di credito, ...; non ordini né preventivi). "
+                    "Modi: 'auto' (dal gruppo scadenze), 'manuale' (una rata, eventualmente già pagata), 'segna_come_pagata' "
+                    "(una rata che salda il dovuto), 'abbuono' (salda con la modalità abbuono, senza movimento di cassa; importo "
+                    "facoltativo, default il residuo), 'storno' (compensa con le rate non pagate dei documenti speculari). "
+                    "Gli ID di modalità di pagamento e conti correnti si trovano con 'configurazione'. " + _AVVISO,
+        inputSchema={"type": "object", "required": ["come", "id_documento", "tipo_documento"], "properties": {
+            "come": {"type": "string", "enum": list(_COME_RATE), "description": "Modo di creazione delle rate."},
+            "id_documento": {"type": "integer", "description": "ID del documento (vedi elenco_documenti)."},
+            "tipo_documento": {"type": ["integer", "string"], "description": "Codice o nome del tipo, come in elenco_documenti."},
+            "importo": {"type": "number", "description": "Importo della rata (manuale, segna_come_pagata, abbuono)."},
+            "id_modalita_pagamento": {"type": "integer", "description": "ID della modalità di pagamento (configurazione tipo='modalita_pagamento')."},
+            "id_cassa": {"type": "integer", "description": "ID della cassa, per i pagamenti in contanti."},
+            "id_conto_corrente": {"type": "integer", "description": "ID del conto corrente (configurazione tipo='conti_correnti')."},
+            "id_gruppo_scadenze": {"type": "integer", "description": "ID del gruppo scadenze (modo 'auto')."},
+            "data_scadenza": {"type": "string", "description": "Scadenza ISO (es. 2026-12-31), obbligatoria per 'manuale' e 'segna_come_pagata'."},
+            "pagata": {"type": "boolean", "description": "Solo 'manuale': true se la rata è già pagata."},
+            "data_pagamento": {"type": "string", "description": "Data del pagamento ISO, per le rate pagate."},
+            "id_rate_da_stornare": {"type": "array", "items": {"type": "integer"}, "description": "Solo 'storno': ID delle rate non pagate da compensare."},
+            "simula": _SIMULA}},
+    ),
 ]
 
 _DISPATCH = {
@@ -1229,11 +1409,15 @@ _DISPATCH = {
     "crea_documento": _crea_documento,
     "crea_ordine_fornitore": _crea_ordine_fornitore,
     "crea_ordine_tra_depositi": _crea_ordine_tra_depositi,
+    "crea_rate": _crea_rate,
+    "finalizza_documento": _finalizza_documento,
+    "finalizza_vendita": _finalizza_vendita,
 }
 
 SCRITTURE = frozenset({"rettifica_giacenza", "crea_cliente", "aggiorna_cliente", "crea_articolo", "aggiorna_articolo",
                        "codice_fornitore", "crea_ordine", "crea_documento", "crea_ordine_fornitore",
-                       "crea_ordine_tra_depositi"})
+                       "crea_ordine_tra_depositi", "crea_rate",
+                       "finalizza_documento", "finalizza_vendita"})
 
 
 def _sanitize(message: str) -> str:

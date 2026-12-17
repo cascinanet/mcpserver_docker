@@ -412,7 +412,8 @@ Tool di lettura: `configurazione`, `cerca_articoli`, `disponibilita_articolo`, `
 `cliente_per_partita_iva`, `fedelta_cliente`, `elenco_documenti`.
 Tool di scrittura: `rettifica_giacenza`, `crea_cliente`, `aggiorna_cliente`, `crea_articolo`,
 `aggiorna_articolo`, `codice_fornitore`, `crea_ordine` (anche preventivi), `crea_documento`,
-`crea_ordine_fornitore`, `crea_ordine_tra_depositi`.
+`crea_ordine_fornitore`, `crea_ordine_tra_depositi`, `crea_rate`, `finalizza_documento`,
+`finalizza_vendita`.
 
 - **Token e rate limit**: il login (`POST /oauth/api/auth/login`) dà un access token JWT di **30
   minuti, senza refresh**, e l'API limita il login a **10 al minuto** per indirizzo. Il server
@@ -496,6 +497,16 @@ nei testi in scrittura (descrizioni, note) la stessa codifica strana che restitu
 un 415 si ripete come multipart); gli ID da usare per depositi, ragioni sociali e numerazioni (con
 `configurazione`, tenendo conto dei 500 sopra). Prima di usarle sul serio, prova ogni operazione
 con `simula: true` e poi con un dato di prova facilmente rimovibile.
+
+**Aggiunte di dicembre 2026** (nuovi endpoint della specifica, non ancora provati sul negozio):
+`configurazione` tipo `gruppi_utenti` (gli ID per `idGruppoOrdine`, `idGruppoMittente`,
+`idGruppoDestinatario`) e `template_preventivi` (l'ID per `idTemplatePreventivo` in
+`crea_ordine` tipo preventivo); `crea_rate` (`POST /documents/crearate`); `finalizza_documento`
+(`POST /documents/finalizedocument`: fatture, DDT, note di credito, ricevute fiscali e passivi) e
+`finalizza_vendita` (`POST /documents/finalizesale`: scontrini, corrispettivi, carichi, resi,
+danneggiamenti, scambi). Un documento creato con `crea_documento` resta aperto finché non viene
+finalizzato: la finalizzazione assegna numero e data definitivi e movimenta il magazzino. Nei
+pagamenti, cassa e conto corrente non usati valgono -1 (il server li imposta se mancano).
 
 ## Struttura
 
